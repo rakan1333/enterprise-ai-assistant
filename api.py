@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 import os
 import secrets
 import threading
+from datetime import datetime
 from pathlib import Path
 
 import agent
@@ -22,8 +23,13 @@ import geofence
 import guardrails
 import hybrid
 import metrics
+import accounts
+import audit
 import migrations
+import notify
 import onboarding
+import reports
+import shifts
 import org
 import ratelimit
 import rag_engine as engine
@@ -123,19 +129,39 @@ app.include_router(chat_adapter.build_chat_route(lambda: state["collection"]))
 _bearer = HTTPBearer(auto_error=False)
 
 
+# ما يُسمح به قبل تغيير كلمة المرور الإجباري — والباقي 403 من الخادم
+_BEFORE_PASSWORD_CHANGE = {"/auth/me", "/auth/password"}
+PASSWORD_CHANGE_REQUIRED = "غيّر كلمة المرور أولاً"
+
+
 def current_user(
+    request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> dict:
-    """يستخرج هوية المستخدم من الرمز.
+    """يستخرج هوية المستخدم من الرمز، ويتحقق أن الحساب ما زال كما وُقِّع.
 
     الحراسة عند مدخل النظام — كل عميل جديد يمرّ بها تلقائياً.
+    التوقيع وحده لا يكفي: حساب حُذف، أو تغيّر دوره، أو تغيّرت كلمة
+    مروره بعد صدور الرمز — رمزه مرفوض فوراً لا بعد ساعات.
     """
     if creds is None:
         raise HTTPException(status_code=401, detail="مطلوب تسجيل الدخول")
     try:
-        return auth.decode_token(creds.credentials)
+        claims = auth.decode_token(creds.credentials)
     except auth.AuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
+
+    st = accounts.token_state(claims.get("sub", ""), path=tools.DB_PATH)
+    if st is None or st["role"] != claims.get("role"):
+        raise HTTPException(status_code=401, detail="الجلسة لم تعد صالحة — سجّل الدخول من جديد")
+    if accounts.token_is_stale(claims, st):
+        raise HTTPException(status_code=401, detail="تغيّرت كلمة المرور — سجّل الدخول من جديد")
+
+    claims["must_change_password"] = st["must_change"]
+    if st["must_change"] and request.url.path not in _BEFORE_PASSWORD_CHANGE:
+        raise HTTPException(status_code=403, detail=PASSWORD_CHANGE_REQUIRED,
+                            headers={"X-Password-Change": "required"})
+    return claims
 
 
 # ---------- نماذج البيانات ----------
@@ -173,6 +199,17 @@ class LoginResponse(BaseModel):
     name: str
     role: str
     employee_id: str
+    must_change_password: bool = False
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=1, max_length=200)
+
+
+class ResetResult(BaseModel):
+    username: str
+    password: str
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=3, max_length=500)
@@ -236,6 +273,9 @@ class MeResponse(BaseModel):
     employment_status: str | None = None
     email: str | None = None
     hire_date: str | None = None
+    username: str | None = None
+    must_change_password: bool = False
+    shift: dict | None = None
 
 
 class TeamMember(BaseModel):
@@ -399,18 +439,60 @@ def login(req: LoginRequest, request: Request):
     try:
         user = auth.authenticate(req.username, req.password)
     except auth.AuthError as e:
+        audit.record(None, "login.failed", req.username.strip().lower()[:40],
+                     {"ip": ratelimit.client_key(request)})
         raise HTTPException(status_code=401, detail=str(e))
 
     # الدخول الناجح يُحرّر العدّاد — الحد ضد الفشل المتكرر لا الاستخدام
     ratelimit.login_limiter.reset(ratelimit.client_key(request))
     ratelimit.login_limiter.reset(acct_key)
 
+    st = accounts.token_state(user["username"], path=tools.DB_PATH) or {}
     return LoginResponse(
         token=auth.create_token(user),
         name=user["employee_name"],
         role=user["role"],
         employee_id=user["employee_id"],
+        must_change_password=bool(st.get("must_change")),
     )
+
+
+@app.post("/auth/password", response_model=LoginResponse, tags=["المصادقة"])
+def change_password(req: PasswordChange, request: Request,
+                    user: dict = Depends(current_user)):
+    """يغيّر كلمة مرور صاحب الرمز فقط، ويعيد رمزاً جديداً.
+
+    كل رمز صدر قبل التغيير يُرفض بعده — على كل الأجهزة.
+    """
+    acct_key = "pw:" + user["sub"]
+    ratelimit.login_limiter.check(acct_key)
+    try:
+        accounts.change_password(user["sub"], req.current_password, req.new_password,
+                                 path=tools.DB_PATH)
+    except accounts.AccountError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    ratelimit.login_limiter.reset(acct_key)
+    audit.record(user, "password.change", user["sub"])
+    fresh = {"username": user["sub"], "employee_id": user["employee_id"],
+             "employee_name": user["name"], "role": user["role"]}
+    return LoginResponse(token=auth.create_token(fresh), name=user["name"],
+                         role=user["role"], employee_id=user["employee_id"],
+                         must_change_password=False)
+
+
+@app.post("/admin/users/{username}/reset-password", response_model=ResetResult,
+          tags=["المصادقة"])
+def reset_password(username: str, user: dict = Depends(current_user)):
+    """كلمة مرور جديدة مولّدة، تظهر مرة واحدة. صاحبها يغيّرها عند أول دخول."""
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail="إعادة التعيين تتطلب صلاحية مسؤول")
+    target = username.strip().lower()
+    try:
+        pw = accounts.reset_password(target, user["sub"], path=tools.DB_PATH)
+    except accounts.AccountError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    audit.record(user, "password.reset", target)
+    return ResetResult(username=target, password=pw)
 
 
 @app.get("/auth/users", response_model=list[UserInfo], tags=["المصادقة"])
@@ -449,6 +531,8 @@ def add_user(req: NewUserRequest, user: dict = Depends(current_user)):
 
     log.info("أنشأ %s حساباً جديداً: %s (%s)", user["name"], req.username, req.role)
 
+    accounts.require_change(req.username.strip().lower(), path=tools.DB_PATH)
+    audit.record(user, "account.create", req.username.strip().lower(), {"role": req.role})
     return NewUserResponse(
         username=req.username.strip().lower(),
         employee_name=req.employee_name.strip(),
@@ -470,6 +554,7 @@ def remove_user(username: str, user: dict = Depends(current_user)):
         raise HTTPException(status_code=404, detail="الحساب غير موجود")
 
     log.warning("حذف %s الحساب: %s", user["name"], username)
+    audit.record(user, "account.delete", username.strip().lower())
 
 
 # ---------- الموظفون (المسؤول) ----------
@@ -486,6 +571,7 @@ class NewEmployeeRequest(BaseModel):
     hire_date: str = Field(default="", max_length=10)
     role: str = Field(default="employee", pattern="^(employee|manager)$")
     password: str = Field(default="", max_length=200)
+    shift_id: int | None = None
 
 
 class NewEmployeeResponse(BaseModel):
@@ -497,6 +583,7 @@ class NewEmployeeResponse(BaseModel):
     department: str
     manager_id: str | None = None
     manager_name: str | None = None
+    shift_id: int | None = None
     password: str | None = None
     note: str = ""
 
@@ -511,6 +598,7 @@ class EmployeeRow(BaseModel):
     manager_name: str | None = None
     annual_leave: int = 0
     leave_used: int = 0
+    shift_id: int | None = None
     employment_status: str = "active"
     username: str | None = None
     role: str | None = None
@@ -535,7 +623,11 @@ def admin_create_employee(req: NewEmployeeRequest, user: dict = Depends(current_
     except onboarding.OnboardingError as e:
         raise HTTPException(status_code=e.status, detail=str(e))
     log.info("أضاف %s الموظف %s (%s)", user["name"], out["employee_id"], out["username"])
+    audit.record(user, "employee.create", out["employee_id"],
+                 {"name": out["name"], "username": out["username"], "role": out["role"],
+                  "department": out["department"], "manager_id": out["manager_id"]})
     note = "كلمة المرور تظهر مرة واحدة — انسخها الآن." if out["password"] else ""
+    note += " سيُطلب من الموظف تغييرها عند أول دخول."
     return NewEmployeeResponse(**out, note=note)
 
 
@@ -564,6 +656,7 @@ def admin_backup(user: dict = Depends(current_user)):
         dst.close()
         src.close()
     log.warning("نزّل %s نسخة احتياطية من قاعدة البيانات", user["name"])
+    audit.record(user, "backup.download", "company.db")
     name = f"company-{datetime.now():%Y%m%d-%H%M}.db"
     return FileResponse(tmp, filename=name, media_type="application/octet-stream",
                         background=BackgroundTask(os.remove, tmp))
@@ -576,7 +669,9 @@ def me(user: dict = Depends(current_user)):
     الحقول الثلاثة الأولى كما كانت (الواجهة تقرؤها)؛ الباقي إضافي
     ويبقى فارغاً إن لم يوجد سجل موظف مرتبط بالحساب.
     """
-    out = {"name": user["name"], "role": user["role"], "id": user["employee_id"]}
+    out = {"name": user["name"], "role": user["role"], "id": user["employee_id"],
+           "username": user["sub"],
+           "must_change_password": bool(user.get("must_change_password"))}
 
     emp = org.employee_by_id(user.get("employee_id") or "", path=tools.DB_PATH)
     if emp:
@@ -591,8 +686,131 @@ def me(user: dict = Depends(current_user)):
             employment_status=emp.get("employment_status") or "active",
             email=emp.get("email"),
             hire_date=emp.get("hire_date"),
+            shift=shifts.shift_for(user["employee_id"], path=tools.DB_PATH),
         )
     return MeResponse(**out)
+
+
+# ---------- التنبيهات ----------
+
+class ReadNotifications(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=200)
+
+
+@app.get("/me/notifications", tags=["التنبيهات"])
+def my_notifications(user: dict = Depends(current_user)):
+    """تنبيهات صاحب الرمز فقط — لا معامل يختار مستلماً."""
+    return notify.inbox(user["employee_id"], path=tools.DB_PATH)
+
+
+@app.post("/me/notifications/read", tags=["التنبيهات"])
+def read_notifications(body: ReadNotifications, user: dict = Depends(current_user)):
+    n = notify.mark_read(user["employee_id"], body.ids or None, path=tools.DB_PATH)
+    return {"marked": n}
+
+
+# ---------- سجل العمليات ----------
+
+@app.get("/admin/audit", tags=["الموظفون"])
+def audit_log(action: str = "", actor: str = "", start: str = "", end: str = "",
+              before_id: int | None = None, limit: int = 100,
+              user: dict = Depends(current_user)):
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail="سجل العمليات يتطلب صلاحية مسؤول")
+    rows = audit.entries(action=action[:40], actor=actor[:40], start=start[:40], end=end[:40],
+                         before_id=before_id, limit=limit, path=tools.DB_PATH)
+    return {"entries": rows, "actions": audit.ACTIONS}
+
+
+# ---------- الورديات ----------
+
+class ShiftIn(BaseModel):
+    name: str = Field(min_length=2, max_length=40)
+    start_time: str = Field(pattern=r"^\d{2}:\d{2}$")
+    end_time: str = Field(pattern=r"^\d{2}:\d{2}$")
+    days: str = Field(default="01234", max_length=7)
+    grace_minutes: int = Field(default=15, ge=0, le=120)
+
+
+class ShiftPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=40)
+    start_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    end_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    days: str | None = Field(default=None, max_length=7)
+    grace_minutes: int | None = Field(default=None, ge=0, le=120)
+    is_active: bool | None = None
+
+
+class ShiftAssign(BaseModel):
+    shift_id: int | None = None
+
+
+NEEDS_ADMIN_SHIFTS = "إدارة الورديات تتطلب صلاحية مسؤول"
+
+
+@app.get("/shifts", tags=["الورديات"])
+def list_shifts(user: dict = Depends(current_user)):
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail=NEEDS_ADMIN_SHIFTS)
+    return {"shifts": shifts.list_shifts(path=tools.DB_PATH)}
+
+
+@app.post("/shifts", status_code=201, tags=["الورديات"])
+def create_shift(body: ShiftIn, user: dict = Depends(current_user)):
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail=NEEDS_ADMIN_SHIFTS)
+    try:
+        out = shifts.create(**body.model_dump(), path=tools.DB_PATH)
+    except shifts.ShiftError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    audit.record(user, "shift.create", str(out["shift_id"]), body.model_dump())
+    return out
+
+
+@app.patch("/shifts/{shift_id}", tags=["الورديات"])
+def patch_shift(shift_id: int, body: ShiftPatch, user: dict = Depends(current_user)):
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail=NEEDS_ADMIN_SHIFTS)
+    fields = body.model_dump(exclude_none=True)
+    try:
+        out = shifts.update(shift_id, path=tools.DB_PATH, **fields)
+    except shifts.ShiftError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    audit.record(user, "shift.update", str(shift_id), fields)
+    return out
+
+
+@app.put("/admin/employees/{employee_id}/shift", tags=["الورديات"])
+def assign_shift(employee_id: str, body: ShiftAssign, user: dict = Depends(current_user)):
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail=NEEDS_ADMIN_SHIFTS)
+    try:
+        out = shifts.assign(employee_id, body.shift_id, path=tools.DB_PATH)
+    except shifts.ShiftError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    audit.record(user, "shift.assign", employee_id, {"shift_id": body.shift_id})
+    return out
+
+
+# ---------- التقرير الشهري ----------
+
+@app.get("/reports/attendance", tags=["الحضور"])
+def attendance_report(month: str = "", user: dict = Depends(current_user)):
+    """Excel للشهر. المدير: شجرته. المسؤول: المؤسسة. النطاق من الخادم."""
+    if not auth.is_elevated(user):
+        raise HTTPException(status_code=403, detail=NEEDS_MANAGER)
+    from fastapi.responses import Response
+    month = month or shifts.today_local().strftime("%Y-%m")
+    try:
+        data, totals = reports.build(tools.attendance_scope(user), month, path=tools.DB_PATH)
+    except shifts.ShiftError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    audit.record(user, "report.download", month, totals)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="attendance-{month}.xlsx"'},
+    )
 
 
 # ---------- النظام ----------
@@ -933,7 +1151,25 @@ def review_request(
         actor=user,
         request_id=getattr(request.state, "request_id", ""),
     )
+    owner = _leave_owner(request_id)
+    audit.record(user, "leave.review", f"#{request_id}",
+                 {"decision": result["status"], "employee_id": owner, "note": req.note})
+    approved = result["status"] == "approved"
+    notify.push(owner, "leave.reviewed",
+                "اعتُمدت إجازتك" if approved else "رُفض طلب إجازتك",
+                (req.note or "").strip(), route="leave")
     return result
+
+
+def _leave_owner(request_id: int) -> str | None:
+    import sqlite3
+    conn = sqlite3.connect(tools.DB_PATH)
+    try:
+        row = conn.execute("SELECT employee_id FROM leave_requests WHERE id = ?",
+                           (request_id,)).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
 
 
 # ---------- المستندات ----------
@@ -1041,6 +1277,8 @@ async def upload_doc(
         actor=user,
         request_id=getattr(request.state, "request_id", ""),
     )
+    if result["status"] == "added":
+        audit.record(user, "document.upload", file.filename, {"chunks": result["chunks"]})
 
     return UploadResult(**result)
 
@@ -1061,6 +1299,7 @@ def delete_doc(doc_hash: str, request: Request, user: dict = Depends(current_use
         raise HTTPException(status_code=404, detail="المستند غير موجود")
     engine.delete_document(col, doc_hash)
     hybrid.invalidate()
+    audit.record(user, "document.delete", doc_hash)
     metrics.record(
         kind="delete", question=doc_hash,
         actor=user, request_id=getattr(request.state, "request_id", ""),
@@ -1082,6 +1321,10 @@ def delete_doc(doc_hash: str, request: Request, user: dict = Depends(current_use
 # ذاتية) — ورفض الدور ليس كشفاً: الموظف يعلم أنه ليس مديراً.
 
 NO_SUCH_RECORD = "لا يوجد سجل بهذا الرقم"
+CORRECTION_LABELS = {
+    "missing_check_in": "حضور غير مسجّل", "missing_check_out": "انصراف غير مسجّل",
+    "wrong_time": "وقت خاطئ", "rejected_location": "موقع مرفوض", "other": "أخرى",
+}
 NO_SUCH_CORRECTION = "لا يوجد طلب تصحيح بهذا الرقم"
 NEEDS_MANAGER = "هذه البيانات تتطلب صلاحية مدير"
 NEEDS_ADMIN = "إدارة المواقع تتطلب صلاحية مسؤول"
@@ -1144,6 +1387,7 @@ class TeamAttendanceRecord(BaseModel):
     verdict: str
     closure: str | None = None
     site_name: str | None = None
+    late_minutes: int | None = None
     duration_minutes: int | None = None
     counts_toward_work: bool
     administrative: bool
@@ -1163,6 +1407,8 @@ class MyAttendanceResponse(BaseModel):
     count: int
     records: list[MyAttendanceRecord]
     totals: Totals
+    shift: dict | None = None
+    today: dict | None = None
 
 
 class TeamAttendanceResponse(BaseModel):
@@ -1361,12 +1607,22 @@ def my_attendance(request: Request, start: str = "", end: str = "",
 
     names = _site_names()
     openrow = attendance.open_session(employee_id)
+    shift = shifts.shift_for(employee_id, path=tools.DB_PATH)
+    today = None
+    if shift:
+        d = shifts.today_local()
+        start_utc = datetime.combine(d, datetime.min.time(), shifts.LOCAL_TZ)
+        todays = attendance.records_for([employee_id], start=start_utc.isoformat())
+        today = shifts.day_status([r for r in todays if shifts.local_day(r["check_in_at"]) == d],
+                                  shift, d)
     return MyAttendanceResponse(
         employee_id=employee_id,
         open_session=_mine(openrow, names) if openrow else None,
         count=len(rows),
         records=[_mine(r, names) for r in rows],
         totals=Totals(**attendance.summarize(rows)),
+        shift=shift,
+        today=today,
     )
 
 
@@ -1383,12 +1639,33 @@ def team_attendance(request: Request, start: str = "", end: str = "",
         raise HTTPException(status_code=400, detail=str(e)) from None
 
     who = attendance.employee_names({r["employee_id"] for r in rows})
+    out = [_theirs(r, _site_names(), who) for r in rows]
+    late = _late_by_record(rows)
+    for rec in out:
+        rec.late_minutes = late.get(rec.record_id)
     return TeamAttendanceResponse(
         scope="org" if scope_ids is None else "team",
         count=len(rows),
-        records=[_theirs(r, _site_names(), who) for r in rows],
+        records=out,
         totals=Totals(**attendance.summarize(rows)),
     )
+
+
+def _late_by_record(rows) -> dict:
+    """التأخير يُنسب لأول جلسة مقبولة للموظف في يومه المحلي."""
+    smap = shifts.shifts_for({r["employee_id"] for r in rows}, path=tools.DB_PATH)
+    groups: dict = {}
+    for r in rows:
+        if shifts.is_session(r) and r["employee_id"] in smap:
+            key = (r["employee_id"], shifts.local_day(r["check_in_at"]))
+            groups.setdefault(key, []).append(r)
+    late = {}
+    for (emp, day), rs in groups.items():
+        st = shifts.day_status(rs, smap[emp], day)
+        if st["late_minutes"]:
+            first = min(rs, key=lambda r: r["check_in_at"])
+            late[first["id"]] = st["late_minutes"]
+    return late
 
 
 @app.get("/sites", response_model=SitesResponse, tags=["الحضور"])
@@ -1417,6 +1694,8 @@ def create_site(body: NewSite, request: Request, user: dict = Depends(current_us
         raise HTTPException(status_code=400, detail=str(e)) from None
     metrics.record(kind="site_create", question=body.name, actor=user,
                    request_id=getattr(request.state, "request_id", ""))
+    audit.record(user, "site.create", s["site_id"],
+                 {"name": s["name"], "radius_m": s["radius_m"]})
     return SiteOut(site_id=s["site_id"], name=s["name"], latitude=s["latitude"],
                    longitude=s["longitude"], radius_m=s["radius_m"],
                    department_id=s["department_id"], is_active=bool(s["is_active"]))
@@ -1433,6 +1712,8 @@ def patch_site(site_id: str, body: SitePatch, user: dict = Depends(current_user)
         raise HTTPException(status_code=400, detail=str(e)) from None
     if s is None:
         raise HTTPException(status_code=404, detail="لا يوجد موقع بهذا الرقم")
+    audit.record(user, "site.update", site_id,
+                 {k: v for k, v in body.model_dump().items() if v is not None})
     return SiteOut(site_id=s["site_id"], name=s["name"], latitude=s["latitude"],
                    longitude=s["longitude"], radius_m=s["radius_m"],
                    department_id=s["department_id"], is_active=bool(s["is_active"]))
@@ -1445,6 +1726,7 @@ def deactivate_site(site_id: str, user: dict = Depends(current_user)):
     s = attendance.set_site_active(site_id, False)
     if s is None:
         raise HTTPException(status_code=404, detail="لا يوجد موقع بهذا الرقم")
+    audit.record(user, "site.deactivate", site_id, {"name": s["name"]})
     return SiteOut(site_id=s["site_id"], name=s["name"], latitude=s["latitude"],
                    longitude=s["longitude"], radius_m=s["radius_m"],
                    department_id=s["department_id"], is_active=bool(s["is_active"]))
@@ -1473,6 +1755,9 @@ def create_correction(body: NewCorrection, request: Request,
         raise HTTPException(status_code=400, detail=result["reason"])
     metrics.record(kind="correction", question=body.kind, actor=user,
                    request_id=getattr(request.state, "request_id", ""))
+    notify.push(notify.manager_of(employee_id, path=tools.DB_PATH), "correction.submitted",
+                "طلب تصحيح حضور من " + notify.name_of(employee_id, path=tools.DB_PATH),
+                CORRECTION_LABELS.get(body.kind, body.kind), route="approvals")
     return CorrectionCreated(**result)
 
 
@@ -1524,4 +1809,9 @@ def review_correction(correction_id: int, body: ReviewCorrection, request: Reque
     metrics.record(kind="correction_review", question=str(correction_id),
                    outcome=result["status"], actor=user,
                    request_id=getattr(request.state, "request_id", ""))
+    audit.record(user, "correction.review", f"#{correction_id}",
+                 {"decision": result["status"], "employee_id": corr["employee_id"]})
+    notify.push(corr["employee_id"], "correction.reviewed",
+                "اعتُمد طلب التصحيح" if result["status"] == "approved" else "رُفض طلب التصحيح",
+                (body.note or "").strip(), route="attendance")
     return ReviewResult(**{k: v for k, v in result.items() if k != "reviewed_by"})

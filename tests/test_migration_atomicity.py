@@ -98,7 +98,7 @@ def test_retry_after_failure_completes(tmp_path, exploding, monkeypatch):
     monkeypatch.undo()
     applied = migrations.migrate(db)
     assert applied[0] == "001_core_tables"
-    assert applied[-1] == "007_attendance_integrity"
+    assert applied[-1] == migrations.MIGRATIONS[-1][0]
     assert migrations.validate_integrity(db)["ok"] is True
 
 

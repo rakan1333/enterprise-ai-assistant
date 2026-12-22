@@ -71,6 +71,7 @@ def create_employee(
     hire_date: str = "",
     role: str = "employee",
     password: str = "",
+    shift_id: int | None = None,
     path=None,
 ) -> dict:
     name = _clean(name, "الاسم", 80)
@@ -158,19 +159,29 @@ def create_employee(
                     raise OnboardingError("المدير ليس على رأس العمل")
                 manager_name = row[0]
 
+            if shift_id is not None:
+                row = conn.execute("SELECT is_active FROM shifts WHERE shift_id = ?",
+                                   (shift_id,)).fetchone()
+                if not row:
+                    raise OnboardingError("الوردية غير موجودة", 404)
+                if not row[0]:
+                    raise OnboardingError("الوردية موقوفة")
+
             employee_id = _next_id(conn, "employees", "employee_id", "EMP-")
             conn.execute(
                 """INSERT INTO employees
                    (employee_id, name, department, job_title, annual_leave, leave_used,
-                    department_id, manager_id, email, employment_status, hire_date, created_at)
-                   VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 'active', ?, ?)""",
+                    department_id, manager_id, email, employment_status, hire_date, created_at,
+                    shift_id)
+                   VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 'active', ?, ?, ?)""",
                 (employee_id, name, department_name, job_title, annual_leave,
-                 department_id, manager_id or None, email or None, hire_date, now),
+                 department_id, manager_id or None, email or None, hire_date, now, shift_id),
             )
             conn.execute(
                 """INSERT INTO users
-                   (username, employee_id, employee_name, password_hash, role, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (username, employee_id, employee_name, password_hash, role, created_at,
+                    must_change_password)
+                   VALUES (?, ?, ?, ?, ?, ?, 1)""",
                 (username, employee_id, name, password_hash, role, now),
             )
             conn.execute("COMMIT")
@@ -189,6 +200,7 @@ def create_employee(
         "department": department_name,
         "manager_id": manager_id or None,
         "manager_name": manager_name,
+        "shift_id": shift_id,
         "password": password if generated else None,
     }
 
@@ -201,7 +213,7 @@ def list_employees(path=None) -> list[dict]:
         rows = conn.execute(
             """SELECT e.employee_id, e.name, e.job_title, e.department_id,
                       e.department, e.manager_id, m.name AS manager_name,
-                      e.annual_leave, e.leave_used,
+                      e.annual_leave, e.leave_used, e.shift_id,
                       COALESCE(e.employment_status,'active') AS employment_status,
                       (SELECT u.username FROM users u
                         WHERE u.employee_id = e.employee_id
@@ -244,8 +256,9 @@ def bootstrap_admin(username: str, password: str, name: str = "مسؤول الن
                 return False
             conn.execute(
                 """INSERT INTO users
-                   (username, employee_id, employee_name, password_hash, role, created_at)
-                   VALUES (?, 'ADMIN-001', ?, ?, 'admin', ?)""",
+                   (username, employee_id, employee_name, password_hash, role, created_at,
+                    must_change_password)
+                   VALUES (?, 'ADMIN-001', ?, ?, 'admin', ?, 1)""",
                 (username, name.strip() or "مسؤول النظام", password_hash, now),
             )
             conn.execute("COMMIT")

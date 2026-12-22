@@ -64,6 +64,15 @@ def test_admin_adds_employee_who_can_use_the_system(api_client, admin, manager):
     me = api_client.get("/auth/me", headers=h).json()
     assert me["id"] == out["employee_id"]
     assert me["department_id"] == dept and me["manager_id"] == "EMP-002"
+    assert me["must_change_password"] is True
+
+    # قبل تغيير كلمة المرور: لا شيء غير /auth/me و/auth/password
+    blocked = api_client.get("/me/leave", headers=h)
+    assert blocked.status_code == 403
+    r = api_client.post("/auth/password", headers=h,
+                        json={"current_password": out["password"], "new_password": "Sara#2026x"})
+    assert r.status_code == 200, r.text
+    h = {"Authorization": "Bearer " + r.json()["token"]}
 
     leave = api_client.get("/me/leave", headers=h)
     assert leave.status_code == 200, leave.text         # كان 404 قبل هذه الميزة
@@ -189,6 +198,8 @@ def test_bootstrap_admin_only_on_empty_db(tmp_path):
     assert onboarding.bootstrap_admin("", "", path=db) is False
     assert onboarding.bootstrap_admin("Rakan", "a-long-admin-pass", "راكان", path=db) is True
     assert _count(db, "SELECT role FROM users WHERE username='rakan'") == "admin"
+    # كلمة المرور في متغيرات البيئة يراها كل من يفتح لوحة الاستضافة: تُغيَّر عند الدخول
+    assert _count(db, "SELECT must_change_password FROM users WHERE username='rakan'") == 1
     # وجود أي حساب يمنع التكرار — لا تغيير لكلمة المرور من البيئة لاحقاً
     assert onboarding.bootstrap_admin("rakan", "another-long-pass", path=db) is False
     assert onboarding.bootstrap_admin("other", "another-long-pass", path=db) is False

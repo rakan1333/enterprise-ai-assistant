@@ -203,7 +203,7 @@ def test_upgrading_a_pre_006_database(tmp_path):
         conn.close()
 
     assert "attendance_records" not in tables(db)
-    assert migrations.migrate(db) == ["006_attendance", "007_attendance_integrity"]
+    assert migrations.migrate(db) == ["006_attendance", "007_attendance_integrity", "008_accounts_audit_notifications_shifts"]
     assert "attendance_records" in tables(db)
 
 

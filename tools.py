@@ -510,6 +510,11 @@ def submit_leave_request(
         conn.close()
 
     log.info("سُجّل طلب إجازة #%d لـ %s", request_id, check["employee_name"])
+    import notify   # داخل الدالة: notify يستورد tools
+    notify.push(notify.manager_of(check["employee_id"], path=DB_PATH), "leave.submitted",
+                "طلب إجازة من " + check["employee_name"],
+                f"{check['days']} يوم تبدأ {check['start_date']}", route="approvals",
+                path=DB_PATH)
 
     return {
         "submitted": True,

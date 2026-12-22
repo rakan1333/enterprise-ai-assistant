@@ -544,6 +544,77 @@ def m007_attendance_integrity(conn) -> None:
         raise
 
 
+def m008_accounts_audit_notifications_shifts(conn) -> None:
+    """خمس ميزات للتشغيل الحقيقي — إضافية بالكامل، لا عمود قائم يُعدَّل.
+
+    users.must_change_password  ← حساب أنشأه غيره: يغيّر كلمته قبل أي عمل
+    users.password_changed_at   ← ثوانٍ منذ 1970. رمز صادر قبلها مرفوض
+    audit_log                    ← من فعل ماذا ومتى. إلحاق فقط
+    notifications                ← تنبيهات داخل النظام لكل موظف
+    shifts + employees.shift_id  ← الدوام المتوقع، بالتوقيت المحلي
+    """
+    if not _has_column(conn, "users", "must_change_password"):
+        conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+    if not _has_column(conn, "users", "password_changed_at"):
+        conn.execute("ALTER TABLE users ADD COLUMN password_changed_at INTEGER")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            at           TEXT NOT NULL,
+            actor        TEXT NOT NULL,
+            actor_name   TEXT,
+            actor_role   TEXT,
+            action       TEXT NOT NULL,
+            target       TEXT,
+            detail       TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)")
+    # السجل لا يُعدَّل ولا يُحذف من داخل التطبيق
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
+        BEFORE UPDATE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
+        BEFORE DELETE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS notifications (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            recipient    TEXT NOT NULL,
+            kind         TEXT NOT NULL,
+            title        TEXT NOT NULL,
+            body         TEXT,
+            route        TEXT,
+            created_at   TEXT NOT NULL,
+            read_at      TEXT
+        )
+    """)
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_notif_recipient
+                    ON notifications(recipient, read_at, id)""")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS shifts (
+            shift_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            name          TEXT NOT NULL UNIQUE,
+            start_time    TEXT NOT NULL,
+            end_time      TEXT NOT NULL,
+            days          TEXT NOT NULL DEFAULT '01234',
+            grace_minutes INTEGER NOT NULL DEFAULT 15,
+            is_active     INTEGER NOT NULL DEFAULT 1,
+            created_at    TEXT
+        )
+    """)
+    if not _has_column(conn, "employees", "shift_id"):
+        conn.execute("ALTER TABLE employees ADD COLUMN shift_id INTEGER REFERENCES shifts(shift_id)")
+
+
 MIGRATIONS = [
     ("001_core_tables",   m001_core_tables),
     ("002_event_actor",   m002_event_actor),
@@ -552,6 +623,7 @@ MIGRATIONS = [
     ("005_organization_structure", m005_organization_structure),
     ("006_attendance", m006_attendance),
     ("007_attendance_integrity", m007_attendance_integrity),
+    ("008_accounts_audit_notifications_shifts", m008_accounts_audit_notifications_shifts),
 ]
 
 

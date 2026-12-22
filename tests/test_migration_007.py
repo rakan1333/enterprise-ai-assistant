@@ -90,8 +90,10 @@ def add_row(db, **kw):
 
 # ---------- التسجيل ----------
 
-def test_007_is_registered_last():
-    assert [n for n, _ in migrations.MIGRATIONS][-1] == "007_attendance_integrity"
+def test_007_is_registered_right_after_006():
+    # كانت «الأخيرة» حتى أُضيفت 008؛ المهم ترتيبها بعد 006 مباشرة
+    names = [n for n, _ in migrations.MIGRATIONS]
+    assert names.index("007_attendance_integrity") == names.index("006_attendance") + 1
 
 
 def test_names_stay_sorted():
@@ -102,7 +104,7 @@ def test_names_stay_sorted():
 def test_upgrading_a_pre_007_database(tmp_path):
     db = through_006(tmp_path)
     assert "idx_att_one_open" not in triggers(db)
-    assert migrations.migrate(db) == ["007_attendance_integrity"]
+    assert migrations.migrate(db) == ["007_attendance_integrity", "008_accounts_audit_notifications_shifts"]
 
 
 def test_rerunning_is_a_no_op(fresh):
@@ -245,7 +247,7 @@ def test_migration_passes_after_explicit_resolution(tmp_path, monkeypatch):
                   "سباق تزامن — عولج يدوياً", extra))
     conn.commit(); conn.close()
 
-    assert migrations.migrate(db) == ["007_attendance_integrity"]
+    assert migrations.migrate(db) == ["007_attendance_integrity", "008_accounts_audit_notifications_shifts"]
 
 
 def test_conflict_message_names_the_record_ids(tmp_path):

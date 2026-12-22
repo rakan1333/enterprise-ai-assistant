@@ -552,6 +552,69 @@ table.t td.dim { color: var(--ink-3); }
 .cred span { color: var(--ink-2); }
 .cred b { font-weight: 600; user-select: all; }
 .cred + .btn { margin-top: var(--s4); }
+
+/* ========================= المرحلة 7 ========================= */
+.in.sm { width: auto; padding: 5px 9px; font-size: 13px; }
+.linkish { background: none; border: 0; color: var(--ink-2); text-decoration: underline;
+           cursor: pointer; font: inherit; padding: 0; }
+table.t tr.dim td { color: var(--ink-3); }
+table.t td.nowrap { white-space: nowrap; }
+table.t td.act { white-space: nowrap; }
+.more { padding: var(--s3) var(--s5); border-top: 1px solid var(--line-soft); }
+.pw-form { max-width: 380px; }
+
+/* الجرس */
+.bell { position: relative; }
+.bell-n {
+  position: absolute; top: -2px; inset-inline-end: -2px;
+  min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px;
+  background: var(--danger); color: #fff; font-size: 10.5px; font-weight: 600;
+  display: grid; place-items: center; line-height: 1;
+}
+.notif-panel {
+  position: fixed; z-index: 60; width: 340px; max-height: min(70vh, 520px); overflow: auto;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
+  box-shadow: 0 12px 32px rgba(14, 23, 38, .14);
+}
+@media (max-width: 720px) {
+  .notif-panel { inset-inline: 8px; width: auto; }
+}
+.np-head { display: flex; align-items: center; gap: var(--s2);
+           padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line-soft);
+           position: sticky; top: 0; background: var(--surface); }
+.np-item {
+  display: grid; gap: 2px; width: 100%; text-align: start; cursor: pointer;
+  padding: 11px var(--s4); background: none; border: 0; border-bottom: 1px solid var(--line-soft);
+  font: inherit; color: var(--ink-2);
+}
+.np-item:hover { background: var(--paper); }
+.np-item b { font-weight: 500; color: var(--ink-2); font-size: 14px; }
+.np-item.unread b { font-weight: 600; color: var(--ink); }
+.np-item.unread { box-shadow: inset -3px 0 0 var(--ink); }
+:root[dir="ltr"] .np-item.unread { box-shadow: inset 3px 0 0 var(--ink); }
+.np-item span { font-size: 13px; }
+.np-item small { font-size: 12px; color: var(--ink-3); }
+.np-empty { padding: var(--s5) var(--s4); }
+
+/* الورديات */
+fieldset.days { border: 0; padding: 0; margin: 0 0 var(--s4); }
+fieldset.days legend { font-size: 13px; color: var(--ink-2); margin-bottom: 6px; padding: 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip input { position: absolute; opacity: 0; pointer-events: none; }
+.chip span {
+  display: inline-block; padding: 5px 11px; border: 1px solid var(--line); border-radius: 999px;
+  font-size: 13px; cursor: pointer; user-select: none;
+}
+.chip input:checked + span { background: var(--ink); border-color: var(--ink); color: #fff; }
+.chip input:focus-visible + span { outline: 2px solid var(--action); outline-offset: 2px; }
+.shift-line { font-size: 13px; color: var(--ink-2); margin-bottom: var(--s3);
+              display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+/* التقرير */
+.card.report { display: flex; align-items: flex-end; gap: var(--s4); flex-wrap: wrap; }
+.card.report h2 { margin-bottom: 4px; }
+.field.inline { margin: 0; }
+.field.inline .in { width: auto; }
 </style>
 </head>
 <body>
@@ -580,6 +643,9 @@ table.t td.dim { color: var(--ink-3); }
   position: absolute; inset-inline: 0; top: 26px;
   height: 12px; border-radius: 6px; background: var(--line-soft);
 }
+/* الوردية: نطاق خافت أعرض من الجلسات، تحتها */
+.shiftband { position: absolute; top: 22px; height: 20px; border-radius: 5px;
+             background: var(--line-soft); border: 1px dashed var(--line); }
 .seg { position: absolute; top: 26px; height: 12px; border-radius: 6px; background: var(--inside); }
 .seg.outside { background: var(--outside); }
 .seg.admin { background: var(--admin); }
@@ -760,6 +826,12 @@ async function api(path, opts = {}) {
   }
 
   if (r.status === 401 && state.token) { signOut(true); throw new ApiError("انتهت الجلسة", 401); }
+  /* الخادم يرفض كل شيء قبل تغيير كلمة المرور الإجباري — لا الواجهة */
+  if (r.status === 403 && r.headers.get("X-Password-Change") === "required" && state.user) {
+    state.mustChange = true;
+    renderPasswordGate();
+    throw new ApiError("غيّر كلمة المرور أولاً", 403);
+  }
 
   let body = null;
   const type = r.headers.get("content-type") || "";
@@ -809,18 +881,22 @@ function readToken() {
   catch (e) { return null; }
 }
 
-function startSession(user) {
+function startSession(user, mustChange) {
   state.user = user;
   state.data = {};
+  state.mustChange = !!mustChange;
   state.route = SHELLS[shellFor(user.role)].pages[0];
   render();
+  if (!state.mustChange) startNotifications();
 }
 
 async function signIn(username, password) {
   const r = await post("/auth/login", { username, password });
+  state.meUsername = username.trim().toLowerCase();
   state.token = r.token;
   saveToken(r.token);
-  startSession({ name: r.name, role: r.role, employee_id: r.employee_id });
+  startSession({ name: r.name, role: r.role, employee_id: r.employee_id },
+               r.must_change_password);
 }
 
 function signOut(expired) {
@@ -828,6 +904,8 @@ function signOut(expired) {
   state.user = null;
   state.data = {};
   state.route = null;
+  state.mustChange = false;
+  stopNotifications();
   saveToken(null);
   render();
   if (expired) toast("انتهت جلستك. سجّل دخولك من جديد.", "warn");
@@ -845,11 +923,12 @@ async function restore() {
   state.token = token;
   try {
     const me = await api("/auth/me");
+    state.meUsername = me.username;
     startSession({
       name: me.name,
       role: me.role,
       employee_id: me.id || me.employee_id,
-    });
+    }, me.must_change_password);
   } catch (e) {
     state.token = null;
     saveToken(null);
@@ -1086,6 +1165,10 @@ const ICONS = {
   eyeOff: ic('<path d="M4 4l16 16"/><path d="M9.6 9.8A3 3 0 0 0 12 15a3 3 0 0 0 2.2-1"/><path d="M6.4 6.9C3.9 8.6 2.5 12 2.5 12S6 18.5 12 18.5c1.5 0 2.8-.4 4-1M17.4 16.1C20 14.4 21.5 12 21.5 12S18 5.5 12 5.5c-.8 0-1.6.1-2.3.3"/>', 17),
   doc:    ic('<path d="M14 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3.5V8h4.5"/>'),
   plus:   ic('<path d="M12 5.5v13M5.5 12h13"/>'),
+  bell:   ic('<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/>'),
+  list:   ic('<path d="M9 6.5h11M9 12h11M9 17.5h11"/><circle cx="4.5" cy="6.5" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="17.5" r="1"/>'),
+  key:    ic('<circle cx="8" cy="15" r="4"/><path d="M11 12l8.5-8.5M16.5 6.5l2.5 2.5M14.5 8.5l2 2"/>'),
+  sheet:  ic('<rect x="4" y="3.5" width="16" height="17" rx="1.8"/><path d="M4 9h16M4 14.5h16M10 3.5v17"/>'),
   back:   ic('<path d="M14 6l-6 6 6 6"/>'),
   moon:   ic('<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/>', 17),
   sun:    ic('<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M21.5 12h-2M4.5 12h-2M18.4 5.6l-1.4 1.4M7 17l-1.4 1.4M18.4 18.4 17 17M7 7 5.6 5.6"/>', 17),
@@ -1265,9 +1348,26 @@ function todaysSessions(A) {
 
 /* حدود المقياس بالساعات: 6 إلى 20 افتراضاً، ويتّسع إن بدأ أحد
    قبل السادسة أو امتدّ بعد الثامنة. */
-function dayScale(sessions) {
+/* الوردية اليوم بتوقيت الجهاز: [بداية, نهاية] أو null إن لم يكن يوم عمل */
+function shiftToday(A) {
+  const s = A.data && A.data.shift;
+  if (!s) return null;
+  const now = new Date();
+  if (s.days.indexOf(String(now.getDay())) < 0) return null;     // getDay: الأحد = 0
+  const [sh, sm] = s.start_time.split(":").map(Number);
+  const a = new Date(now); a.setHours(sh, sm, 0, 0);
+  const b = new Date(a.getTime() + s.minutes * 60000);
+  return { a, b, s };
+}
+
+function dayScale(sessions, sh) {
   const now = new Date();
   let lo = 6, hi = 20;
+  if (sh) {
+    lo = Math.min(lo, sh.a.getHours());
+    if (sameLocalDay(sh.b, now)) hi = Math.max(hi, sh.b.getHours() + (sh.b.getMinutes() ? 1 : 0));
+    else hi = 24;
+  }
   sessions.forEach(r => {
     const a = asDate(r.check_in_at);
     if (a) lo = Math.min(lo, a.getHours());
@@ -1281,7 +1381,8 @@ function dayScale(sessions) {
 function dayLine(A) {
   const sessions = todaysSessions(A);
   const open = A.data.open_session;
-  const { lo, hi } = dayScale(sessions);
+  const sh = shiftToday(A);
+  const { lo, hi } = dayScale(sessions, sh);
   const now = new Date();
   const base = new Date(now); base.setHours(lo, 0, 0, 0);
   const span = (hi - lo) * 3600000;
@@ -1304,15 +1405,20 @@ function dayLine(A) {
       '" style="inset-inline-start:0;width:' + pos(now).toFixed(2) + '%"></i>' : "";
 
   let marks = "";
+  /* الوردية شريط خافت تحت الجلسات: أين يُتوقَّع أن تكون */
+  const band = sh
+    ? '<i class="shiftband" style="inset-inline-start:' + pos(sh.a).toFixed(2) + "%;width:" +
+        Math.max(.6, pos(sh.b) - pos(sh.a)).toFixed(2) + '%"></i>' : "";
   if (open) {
     const a = asDate(open.check_in_at);
     if (a && sameLocalDay(a, now))
       marks += '<i class="pin ' + verdictTone(open.in_verdict) +
         '" style="inset-inline-start:' + pos(a).toFixed(2) + '%"></i>';
-    const goal = a ? new Date(a.getTime() + 8 * 3600000) : null;
+    /* بوردية: النهاية نهايتها. بدونها: ثماني ساعات من الحضور */
+    const goal = sh ? sh.b : (a ? new Date(a.getTime() + 8 * 3600000) : null);
     if (goal && goal < new Date(base.getTime() + span))
       marks += '<span class="goal" style="inset-inline-start:' + pos(goal).toFixed(2) +
-        '%"><span>8 ساعات</span></span>';
+        '%"><span>' + (sh ? "نهاية الوردية" : "8 ساعات") + "</span></span>";
   }
   marks += '<span class="needle" style="inset-inline-start:' + pos(now).toFixed(2) + '%">' +
     "<span>الآن " + esc(clock(now.toISOString())) + "</span></span>";
@@ -1324,7 +1430,7 @@ function dayLine(A) {
   }
 
   return '<div class="line" role="img" aria-label="' + esc(dayLineLabel(A)) + '">' +
-      '<div class="track"><i class="rail"></i>' + carried + segs + marks + "</div>" +
+      '<div class="track"><i class="rail"></i>' + band + carried + segs + marks + "</div>" +
       '<div class="ticks" aria-hidden="true">' + ticks + "</div>" +
     "</div>";
 }
@@ -1364,7 +1470,18 @@ function dayCardHtml(A, { compact } = {}) {
     ? '<div class="note warn">' + esc(GEO_BLOCKED) + "</div>"
     : '<button class="btn primary lg" id="atGo">' + (open ? "تسجيل انصراف" : "تسجيل حضور") + "</button>";
 
+  const sh = shiftToday(A), T = A.data.today;
+  const shiftLine = A.data.shift
+    ? '<div class="shift-line">' +
+        (sh ? "ورديتك اليوم " + '<span class="ltr">' + esc(A.data.shift.start_time + "–" + A.data.shift.end_time) + "</span>"
+            : "لا وردية لك اليوم") +
+        (T && T.late_minutes ? ' <span class="tag outside">تأخير ' + esc(hours(T.late_minutes)) + "</span>" : "") +
+        (T && T.early_leave_minutes ? ' <span class="tag outside">خروج مبكر ' + esc(hours(T.early_leave_minutes)) + "</span>" : "") +
+      "</div>"
+    : "";
+
   return '<div class="card day">' +
+      shiftLine +
       '<div class="day-top">' + state_ +
         '<span class="grow"></span>' +
         (open ? '<div class="elapsed">' + hoursHtml(minutesSince(open.check_in_at)) + "</div>" : "") +
@@ -2025,13 +2142,11 @@ PAGES.settings = {
         line("المدير", m.manager_name) +
         line("البريد", m.email) +
         line("تاريخ التعيين", m.hire_date ? day(m.hire_date) : "") +
+        line("اسم المستخدم", m.username) +
+        line("الوردية", m.shift ? m.shift.name + " (" + m.shift.start_time + "–" + m.shift.end_time + ")، " + m.shift.days_label : "") +
       "</div>" +
 
-      '<div class="card" style="margin-top:var(--s5)">' +
-        '<h2 style="margin-bottom:var(--s2)">كلمة المرور</h2>' +
-        '<p style="color:var(--ink-2)">تغيير كلمة المرور يتمّ عن طريق مسؤول النظام. ' +
-          "لا توجد صفحة لتغييرها بنفسك بعد.</p>" +
-      "</div>" +
+      passwordCardHtml() +
 
       '<div class="card" style="margin-top:var(--s5)">' +
         '<h2 style="margin-bottom:var(--s2)">تسجيل الموقع</h2>' +
@@ -2049,6 +2164,7 @@ PAGES.settings = {
           "</div>"
         : "");
 
+    wirePasswordCard();
     const b = $("stBackup");
     if (b) b.onclick = async () => {
       b.disabled = true;
@@ -2350,9 +2466,11 @@ function drawPastDecisions() {
 /* ===================== حضور الفريق ===================== */
 
 PAGES.teamAttendance = {
-  render: () => '<div class="stack"><section id="taBody">' + skeleton(4) + "</section></div>",
+  render: () => '<div class="stack"><section id="taReport">' + reportCardHtml("فريقك") + "</section>" +
+    '<section id="taBody">' + skeleton(4) + "</section></div>",
 
   async mount() {
+    wireReportCard();
     await loadTeamAtt();
     if (state.route !== "teamAttendance") return;
 
@@ -2366,8 +2484,9 @@ PAGES.teamAttendance = {
     const by = {};
     (A.data || []).forEach(r => {
       const k = r.employee_id;
-      by[k] = by[k] || { name: r.employee_name || k, n: 0, minutes: 0, open: false };
+      by[k] = by[k] || { name: r.employee_name || k, n: 0, minutes: 0, open: false, late: 0, lateMin: 0 };
       by[k].n += 1;
+      if (r.late_minutes) { by[k].late += 1; by[k].lateMin += r.late_minutes; }
       if (r.counts_toward_work && r.duration_minutes) by[k].minutes += r.duration_minutes;
       if (!r.check_out_at) by[k].open = true;
     });
@@ -2379,12 +2498,14 @@ PAGES.teamAttendance = {
           '<span class="meta">' + rows.length + " موظفاً</span></div>" +
         (rows.length
           ? '<div class="t-wrap"><table class="t"><thead><tr>' +
-              "<th>الموظف</th><th>الجلسات</th><th>الساعات المحتسبة</th><th>الآن</th>" +
+              "<th>الموظف</th><th>الجلسات</th><th>الساعات المحتسبة</th><th>التأخير</th><th>الآن</th>" +
             "</tr></thead><tbody>" +
             rows.map(([id, e]) =>
               "<tr><td>" + esc(e.name) + "</td>" +
                 '<td class="num">' + e.n + "</td>" +
                 '<td class="num">' + esc(hours(e.minutes)) + "</td>" +
+                "<td>" + (e.late ? '<span class="tag outside">' + e.late + " يوم، " + esc(hours(e.lateMin)) + "</span>"
+                                 : '<span class="sub">—</span>') + "</td>" +
                 "<td>" + (e.open ? '<span class="tag inside">حاضر</span>'
                                  : '<span class="tag plain">—</span>') + "</td></tr>").join("") +
             "</tbody></table></div>"
@@ -2467,7 +2588,9 @@ PAGES.overview = {
       '<div class="grid two">' +
         '<section id="ovOrg">' + skeleton(2) + "</section>" +
         '<section id="ovSites">' + skeleton(2) + "</section>" +
-      "</div></div>",
+      "</div>" +
+      '<section id="ovReport">' + reportCardHtml("كل الموظفين") + "</section>" +
+    "</div>",
 
   async mount() {
     await Promise.all([loadHealth(), loadOrg(), loadSites(), loadStats()]);
@@ -2475,6 +2598,7 @@ PAGES.overview = {
 
     const H = state.data.health, O = state.data.org,
           S = state.data.sites, T = state.data.stats;
+    wireReportCard();
 
     const h = H.state === "ready" ? H.data : {};
     const t = T.state === "ready" ? T.data : {};
@@ -2545,7 +2669,7 @@ PAGES.people = {
       '<section id="pplAcc"></section></div>',
 
   async mount() {
-    await Promise.all([loadEmployees(), loadUsers(), loadDepts()]);
+    await Promise.all([loadEmployees(), loadUsers(), loadDepts(), loadShifts()]);
     if (state.route !== "people") return;
     drawPeople();
   },
@@ -2556,7 +2680,8 @@ const loadDepts = force => load("depts", "/org/departments",
                                 { force, pick: r => (r && r.departments) || [] });
 
 async function refreshPeople() {
-  await Promise.all([loadEmployees(true), loadUsers(true), loadDepts(true), loadOrg(true)]);
+  await Promise.all([loadEmployees(true), loadUsers(true), loadDepts(true), loadOrg(true),
+                     loadShifts(true)]);
   if (state.route === "people") drawPeople();
 }
 
@@ -2591,17 +2716,20 @@ function drawPeople() {
         '<button class="btn primary sm" id="pplNew">' + ICONS.plus + " موظف جديد</button></div>" +
       (emps.length
         ? '<div class="t-wrap"><table class="t"><thead><tr>' +
-            "<th>الاسم</th><th>القسم</th><th>المدير</th>" +
+            "<th>الاسم</th><th>القسم</th><th>المدير</th><th>الوردية</th>" +
             "<th>اسم المستخدم</th><th>الصلاحية</th><th></th></tr></thead><tbody>" +
           emps.map(e =>
             "<tr><td><b>" + esc(e.name) + "</b>" +
                 '<div class="sub">' + esc(e.job_title || "") + "</div></td>" +
               "<td>" + esc(e.department || "—") + "</td>" +
               "<td>" + esc(e.manager_name || "—") + "</td>" +
+              "<td>" + shiftSelectHtml(e) + "</td>" +
               '<td class="ltr">' + (e.username ? esc(e.username) : '<span class="sub">بلا حساب</span>') + "</td>" +
               "<td>" + (e.role ? '<span class="tag plain">' + esc(ROLE_AR[e.role] || e.role) + "</span>" : "") + "</td>" +
               '<td class="act">' + (e.username
-                ? '<button class="btn ghost sm" data-rm="' + esc(e.username) +
+                ? '<button class="btn ghost sm" data-reset="' + esc(e.username) +
+                  '" data-who="' + esc(e.name) + '">إعادة تعيين</button>' +
+                  '<button class="btn ghost sm" data-rm="' + esc(e.username) +
                   '" data-who="' + esc(e.name) + '">حذف الحساب</button>' : "") +
               "</td></tr>").join("") +
           "</tbody></table></div>"
@@ -2624,8 +2752,11 @@ function drawPeople() {
               '<td class="ltr">' + esc(u.username) + "</td>" +
               '<td><span class="tag ' + (u.role === "admin" ? "admin" : "plain") + '">' +
                 esc(ROLE_AR[u.role] || u.role) + "</span></td>" +
-              '<td class="act"><button class="btn ghost sm" data-rm="' + esc(u.username) +
-                '" data-who="' + esc(u.employee_name) + '">حذف</button></td></tr>').join("") +
+              '<td class="act">' + (u.username === state.meUsername ? '<span class="sub">حسابك</span>'
+                : '<button class="btn ghost sm" data-reset="' + esc(u.username) +
+                  '" data-who="' + esc(u.employee_name) + '">إعادة تعيين</button>' +
+                  '<button class="btn ghost sm" data-rm="' + esc(u.username) +
+                  '" data-who="' + esc(u.employee_name) + '">حذف</button>') + "</td></tr>").join("") +
           "</tbody></table></div>"
         : '<p class="sub pad">لا حسابات إدارة غير حسابك.</p>') +
     "</div>";
@@ -2634,6 +2765,48 @@ function drawPeople() {
   $("pplAdmin").onclick = newAdminDialog;
   document.querySelectorAll("#pplEmp [data-rm], #pplAcc [data-rm]").forEach(b => {
     b.onclick = () => removeAccount(b.dataset.rm, b.dataset.who);
+  });
+  document.querySelectorAll("#pplEmp [data-reset], #pplAcc [data-reset]").forEach(b => {
+    b.onclick = () => resetDialog(b.dataset.reset, b.dataset.who);
+  });
+  document.querySelectorAll("#pplEmp select[data-shift]").forEach(sel => {
+    sel.onchange = async () => {
+      const v = sel.value;
+      sel.disabled = true;
+      try {
+        await api("/admin/employees/" + encodeURIComponent(sel.dataset.shift) + "/shift",
+                  { method: "PUT", body: JSON.stringify({ shift_id: v ? +v : null }) });
+        toast("حُفظت الوردية", "ok");
+        await loadEmployees(true);
+      } catch (e) { toast(e.message, "err"); }
+      finally { sel.disabled = false; }
+    };
+  });
+}
+
+function shiftSelectHtml(e) {
+  const list = (state.data.shifts && state.data.shifts.data) || [];
+  if (!list.length) return '<span class="sub">—</span>';
+  return '<select class="in sm" data-shift="' + esc(e.employee_id) + '" aria-label="وردية ' + esc(e.name) + '">' +
+    '<option value="">بلا وردية</option>' +
+    list.filter(s => s.is_active || s.shift_id === e.shift_id).map(s =>
+      '<option value="' + s.shift_id + '"' + (s.shift_id === e.shift_id ? " selected" : "") + ">" +
+        esc(s.name + " " + shiftWindow(s)) + "</option>").join("") +
+  "</select>";
+}
+
+function resetDialog(username, who) {
+  dialog({
+    title: "إعادة تعيين كلمة المرور",
+    confirmLabel: "إعادة التعيين",
+    body: "<p>ستُولَّد كلمة مرور جديدة لـ <b>" + esc(who) + "</b>، وتُغلق جلساته الحالية، " +
+          "ويُطلب منه تغييرها عند أول دخول.</p>",
+    async onConfirm() {
+      try {
+        const r = await post("/admin/users/" + encodeURIComponent(username) + "/reset-password");
+        credentialsDialog({ name: who, username: r.username, password: r.password, department: "" });
+      } catch (e) { toast(e.message, "err"); return false; }
+    },
   });
 }
 
@@ -2669,6 +2842,13 @@ function newEmployeeDialog() {
         '<label class="field"><span>رصيد الإجازة السنوية</span>' +
           '<input class="in ltr" id="neLeave" type="number" min="0" max="60" value="21"></label>' +
       "</div>" +
+      ((state.data.shifts && state.data.shifts.data || []).some(s => s.is_active)
+        ? '<label class="field"><span>الوردية</span><select class="in" id="neShift">' +
+            '<option value="">بلا وردية</option>' +
+            state.data.shifts.data.filter(s => s.is_active).map(s =>
+              '<option value="' + s.shift_id + '">' + esc(s.name + " " + shiftWindow(s)) + "</option>").join("") +
+          "</select></label>"
+        : "") +
       '<label class="field"><span>اسم المستخدم</span>' +
         '<input class="in ltr" id="neUser" autocapitalize="off" spellcheck="false" ' +
           'placeholder="sara.q" maxlength="32"></label>' +
@@ -2692,6 +2872,7 @@ function newEmployeeDialog() {
         annual_leave: parseInt($("neLeave").value, 10),
         username: $("neUser").value.trim().toLowerCase(),
         password: $("nePass").value,
+        shift_id: $("neShift") && $("neShift").value ? +$("neShift").value : null,
       };
       if (!body.name || !body.job_title || !body.username ||
           (deptVal === NEW && !body.new_department)) {
@@ -2719,7 +2900,8 @@ function credentialsDialog(r, typed) {
       '<div class="cred"><span>اسم المستخدم</span><b class="ltr">' + esc(r.username) + "</b></div>" +
       '<div class="cred"><span>كلمة المرور</span><b class="ltr">' +
         (r.password ? esc(r.password) : "التي كتبتها") + "</b></div>" +
-      '<div class="cred"><span>القسم</span><b>' + esc(r.department) + "</b></div>" +
+      (r.department ? '<div class="cred"><span>القسم</span><b>' + esc(r.department) + "</b></div>" : "") +
+      '<p class="sub" style="margin-top:var(--s3)">سيُطلب منه اختيار كلمة مرور خاصة عند أول دخول.</p>' +
       (r.password ? '<button class="btn sm" id="credCopy">' + "نسخ البيانات</button>" : ""),
     onReady() {
       const b = $("credCopy");
@@ -3010,6 +3192,447 @@ PAGES.usage = {
 </script>
 <script>
 /* ===================================================================
+   المرحلة 7: كلمة المرور، التنبيهات، الورديات، سجل العمليات، التقرير.
+
+   كل ما هنا عرض. الخادم يرفض ما قبل تغيير كلمة المرور، ويحدّد من
+   يرى أي تنبيه وأي تقرير — الواجهة تعرض ما يصلها فقط.
+   =================================================================== */
+
+/* ===================== كلمة المرور ===================== */
+
+function passwordFieldsHtml(p, currentLabel) {
+  return '<label class="field" for="' + p + 'Cur"><span>' + esc(currentLabel) + "</span>" +
+      '<input class="in ltr" id="' + p + 'Cur" type="password" autocomplete="current-password"></label>' +
+    '<label class="field" for="' + p + 'New"><span>كلمة المرور الجديدة</span>' +
+      '<input class="in ltr" id="' + p + 'New" type="password" autocomplete="new-password" ' +
+        'aria-describedby="' + p + 'Hint"></label>' +
+    '<label class="field" for="' + p + 'Rep"><span>أعد كتابتها</span>' +
+      '<input class="in ltr" id="' + p + 'Rep" type="password" autocomplete="new-password"></label>' +
+    '<p class="sub" id="' + p + 'Hint">8 محارف على الأقل، بحروف وأرقام. لا تستعمل اسم المستخدم.</p>';
+}
+
+/* يعيد الرمز الجديد، أو يرمي برسالة تُعرض كما هي */
+async function submitPassword(p) {
+  const cur = $(p + "Cur").value, nw = $(p + "New").value, rep = $(p + "Rep").value;
+  if (!cur || !nw) throw new Error("اكتب كلمة المرور الحالية والجديدة.");
+  if (nw.length < 8) throw new Error("كلمة المرور الجديدة 8 محارف على الأقل.");
+  if (nw !== rep) throw new Error("الكلمتان الجديدتان غير متطابقتين.");
+  const r = await post("/auth/password", { current_password: cur, new_password: nw });
+  state.token = r.token;
+  saveToken(r.token);
+  return r;
+}
+
+function renderPasswordGate() {
+  $("root").innerHTML =
+    '<div class="auth">' + ringField() +
+      '<form class="auth-card" id="gateForm" novalidate>' +
+        ringMark() +
+        "<h1>اختر كلمة مرورك</h1>" +
+        '<p class="auth-sub">حسابك جديد أو أُعيد تعيينه. كلمة المرور الحالية يعرفها ' +
+          "من سلّمك إياها — غيّرها لتصبح لك وحدك.</p>" +
+        passwordFieldsHtml("gt", "كلمة المرور التي استلمتها") +
+        '<button class="btn primary wide" id="gtGo" type="submit">حفظ والمتابعة</button>' +
+        '<div id="gtErr" role="alert"></div>' +
+        '<p class="auth-foot"><button class="linkish" type="button" id="gtOut">خروج</button></p>' +
+      "</form>" +
+    "</div>";
+
+  $("gtCur").focus();
+  $("gtOut").onclick = () => signOut(false);
+  $("gateForm").onsubmit = async e => {
+    e.preventDefault();
+    const btn = $("gtGo"), err = $("gtErr");
+    err.innerHTML = "";
+    btn.disabled = true;
+    try {
+      await submitPassword("gt");
+      state.mustChange = false;
+      state.data = {};
+      render();
+      startNotifications();
+      toast("حُفظت كلمة المرور", "ok");
+    } catch (ex) {
+      err.innerHTML = '<div class="auth-err">' + esc(ex.message) + "</div>";
+      btn.disabled = false;
+    }
+  };
+}
+
+function passwordCardHtml() {
+  return '<div class="card" style="margin-top:var(--s5)">' +
+      '<h2 style="margin-bottom:var(--s3)">كلمة المرور</h2>' +
+      '<form id="pwForm" class="pw-form" novalidate>' +
+        passwordFieldsHtml("st", "كلمة المرور الحالية") +
+        '<button class="btn sm" id="stGo" type="submit">تغيير كلمة المرور</button>' +
+      "</form>" +
+      '<p class="sub" style="margin-top:var(--s3)">بعد التغيير تُغلق جلساتك على الأجهزة الأخرى.</p>' +
+    "</div>";
+}
+
+function wirePasswordCard() {
+  const f = $("pwForm");
+  if (!f) return;
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const btn = $("stGo");
+    btn.disabled = true;
+    try {
+      await submitPassword("st");
+      ["stCur", "stNew", "stRep"].forEach(id => { $(id).value = ""; });
+      toast("تغيّرت كلمة المرور", "ok");
+    } catch (ex) { toast(ex.message, "err"); }
+    finally { btn.disabled = false; }
+  };
+}
+
+/* ===================== التنبيهات ===================== */
+
+let notifTimer = null;
+
+const notifEnabled = () =>
+  !!(state.user && state.user.role !== "admin" && !state.mustChange);
+
+function bellHtml(id) {
+  if (!notifEnabled()) return "";
+  const n = (state.notifs && state.notifs.unread) || 0;
+  return '<button class="btn ghost sm bell" id="' + id + '" aria-haspopup="dialog" ' +
+    'aria-label="التنبيهات' + (n ? "، " + n + " غير مقروء" : "") + '">' + ICONS.bell +
+    (n ? '<span class="bell-n" aria-hidden="true">' + (n > 9 ? "9+" : n) + "</span>" : "") +
+  "</button>";
+}
+
+async function refreshNotifs() {
+  if (!notifEnabled()) return;
+  try {
+    const r = await api("/me/notifications");
+    const before = state.notifs ? state.notifs.unread : -1;
+    state.notifs = r;
+    if (before !== r.unread) refreshNav();
+    drawNotifPanel();
+  } catch (e) { /* صامت: التنبيه لا يستحقّ إنذاراً إن تعذّر */ }
+}
+
+function startNotifications() {
+  stopNotifications();
+  if (!notifEnabled()) return;
+  refreshNotifs();
+  notifTimer = setInterval(() => { if (!document.hidden) refreshNotifs(); }, 60000);
+}
+
+function stopNotifications() {
+  if (notifTimer) clearInterval(notifTimer);
+  notifTimer = null;
+  state.notifs = null;
+  closeNotifPanel();
+}
+
+function closeNotifPanel() {
+  const p = $("notifPanel");
+  p && p.remove();
+}
+
+function toggleNotifPanel(btn) {
+  if ($("notifPanel")) { closeNotifPanel(); return; }
+  const p = document.createElement("div");
+  p.id = "notifPanel";
+  p.className = "notif-panel";
+  p.setAttribute("role", "dialog");
+  p.setAttribute("aria-label", "التنبيهات");
+  const r = btn.getBoundingClientRect();
+  p.style.top = Math.round(r.bottom + 6) + "px";
+  if (window.innerWidth > 720) p.style.right = Math.max(8, Math.round(window.innerWidth - r.right)) + "px";
+  document.body.appendChild(p);
+  drawNotifPanel();
+  refreshNotifs();
+}
+
+function drawNotifPanel() {
+  const p = $("notifPanel");
+  if (!p) return;
+  const N = state.notifs;
+  const items = (N && N.items) || [];
+  p.innerHTML =
+    '<div class="np-head"><b class="grow">التنبيهات</b>' +
+      (N && N.unread ? '<button class="btn ghost sm" id="npAll">تعليم الكل مقروءاً</button>' : "") +
+    "</div>" +
+    (items.length
+      ? '<div class="np-list">' + items.map(i =>
+          '<button class="np-item' + (i.read_at ? "" : " unread") + '" data-id="' + i.id +
+            '" data-route="' + esc(i.route || "") + '">' +
+            "<b>" + esc(i.title) + "</b>" +
+            (i.body ? "<span>" + esc(i.body) + "</span>" : "") +
+            "<small>" + esc(ago(i.created_at)) + "</small>" +
+          "</button>").join("") + "</div>"
+      : '<p class="sub np-empty">لا تنبيهات. ستصلك هنا قرارات طلباتك وما ينتظر موافقتك.</p>');
+
+  const all = $("npAll");
+  all && (all.onclick = async () => {
+    await post("/me/notifications/read", { ids: [] }).catch(() => {});
+    refreshNotifs();
+  });
+  p.querySelectorAll(".np-item").forEach(b => {
+    b.onclick = async () => {
+      const id = +b.dataset.id, route = b.dataset.route;
+      closeNotifPanel();
+      post("/me/notifications/read", { ids: [id] }).then(refreshNotifs).catch(() => {});
+      const shell = SHELLS[shellFor(state.user.role)];
+      /* المدير يرى «إجازتك» و«حضورك» في صفحة حضوري */
+      const target = shell.pages.indexOf(route) >= 0 ? route
+                   : (route === "leave" || route === "attendance") && shell.pages.indexOf("mine") >= 0 ? "mine"
+                   : null;
+      if (target) { state.data = {}; state.route = null; go(target); }
+    };
+  });
+}
+
+function ago(s) {
+  const d = asDate(s);
+  if (!d) return "";
+  const m = Math.floor((Date.now() - d.getTime()) / 60000);
+  if (m < 1) return "الآن";
+  if (m < 60 * 24) return "قبل " + hours(m);
+  return day(s);
+}
+
+document.addEventListener("click", e => {
+  const p = $("notifPanel");
+  if (p && !p.contains(e.target) && !e.target.closest(".bell")) closeNotifPanel();
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeNotifPanel(); });
+
+/* ===================== الورديات ===================== */
+
+const DAY_SHORT = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+const loadShifts = force => load("shifts", "/shifts", { force, pick: r => (r && r.shifts) || [] });
+
+const shiftWindow = s => s.start_time + "–" + s.end_time;
+
+PAGES.shifts = {
+  render: () => '<div class="stack"><section id="shBody">' + skeleton(3) + "</section></div>",
+
+  async mount() {
+    await loadShifts(true);
+    if (state.route !== "shifts") return;
+    drawShifts();
+  },
+};
+
+function drawShifts() {
+  const host = $("shBody");
+  if (!host) return;
+  const S = state.data.shifts;
+  if (S.state === "error") { host.innerHTML = errorCard(S.error); return; }
+  const list = S.data || [];
+
+  host.innerHTML =
+    '<div class="card flush">' +
+      '<div class="card-head"><h2 class="grow">الورديات</h2>' +
+        '<button class="btn primary sm" id="shNew">' + ICONS.plus + " وردية جديدة</button></div>" +
+      (list.length
+        ? '<div class="t-wrap"><table class="t"><thead><tr>' +
+            "<th>الوردية</th><th>الوقت</th><th>الأيام</th><th>مهلة التأخير</th>" +
+            "<th>الموظفون</th><th></th></tr></thead><tbody>" +
+          list.map(s =>
+            "<tr" + (s.is_active ? "" : ' class="dim"') + "><td><b>" + esc(s.name) + "</b>" +
+                (s.is_active ? "" : ' <span class="tag plain">موقوفة</span>') + "</td>" +
+              '<td class="ltr num">' + esc(shiftWindow(s)) + "</td>" +
+              "<td>" + esc(s.days_label) + "</td>" +
+              '<td class="num">' + s.grace_minutes + " د</td>" +
+              '<td class="num">' + s.members + "</td>" +
+              '<td class="act"><button class="btn ghost sm" data-edit="' + s.shift_id + '">تعديل</button>' +
+                '<button class="btn ghost sm" data-toggle="' + s.shift_id + '">' +
+                  (s.is_active ? "إيقاف" : "تفعيل") + "</button></td></tr>").join("") +
+          "</tbody></table></div>"
+        : empty(ICONS.clock, "لا ورديات بعد",
+                "أضف وردية ثم عيّنها للموظفين من صفحة الموظفين. بدون وردية لا يُحسب تأخير.")) +
+    "</div>";
+
+  $("shNew").onclick = () => shiftDialog(null);
+  host.querySelectorAll("[data-edit]").forEach(b => {
+    b.onclick = () => shiftDialog(list.find(s => s.shift_id === +b.dataset.edit));
+  });
+  host.querySelectorAll("[data-toggle]").forEach(b => {
+    b.onclick = async () => {
+      const s = list.find(x => x.shift_id === +b.dataset.toggle);
+      try {
+        await api("/shifts/" + s.shift_id, { method: "PATCH",
+          body: JSON.stringify({ is_active: !s.is_active }) });
+        toast(s.is_active ? "أُوقفت الوردية" : "فُعّلت الوردية", "ok");
+        await loadShifts(true); drawShifts();
+      } catch (e) { toast(e.message, "err"); }
+    };
+  });
+}
+
+function shiftDialog(s) {
+  const days = s ? s.days : "01234";
+  dialog({
+    title: s ? "تعديل الوردية" : "وردية جديدة",
+    confirmLabel: s ? "حفظ" : "إضافة",
+    body:
+      '<label class="field"><span>الاسم</span>' +
+        '<input class="in" id="shName" maxlength="40" placeholder="صباحي" value="' + esc(s ? s.name : "") + '"></label>' +
+      '<div class="pair">' +
+        '<label class="field"><span>من</span><input class="in ltr" id="shStart" type="time" value="' +
+          esc(s ? s.start_time : "07:00") + '"></label>' +
+        '<label class="field"><span>إلى</span><input class="in ltr" id="shEnd" type="time" value="' +
+          esc(s ? s.end_time : "15:00") + '"></label>' +
+      "</div>" +
+      '<fieldset class="field days"><legend>أيام العمل</legend><div class="chips">' +
+        DAY_SHORT.map((d, i) =>
+          '<label class="chip"><input type="checkbox" value="' + i + '"' +
+            (days.indexOf(String(i)) >= 0 ? " checked" : "") + "><span>" + d + "</span></label>").join("") +
+      "</div></fieldset>" +
+      '<label class="field"><span>مهلة التأخير (دقائق)</span>' +
+        '<input class="in ltr" id="shGrace" type="number" min="0" max="120" value="' +
+          (s ? s.grace_minutes : 15) + '"></label>' +
+      '<p class="sub">الحضور بعد البداية بأكثر من المهلة يُسجَّل تأخيراً. ' +
+        "وردية تنتهي قبل بدايتها (ليلية) تُحسب نهايتها في اليوم التالي.</p>",
+    async onConfirm() {
+      const body = {
+        name: $("shName").value.trim(),
+        start_time: $("shStart").value,
+        end_time: $("shEnd").value,
+        days: [...document.querySelectorAll(".days input:checked")].map(c => c.value).join(""),
+        grace_minutes: parseInt($("shGrace").value, 10) || 0,
+      };
+      if (!body.name || !body.days) { toast("اكتب الاسم واختر يوماً واحداً على الأقل", "warn"); return false; }
+      try {
+        if (s) await api("/shifts/" + s.shift_id, { method: "PATCH", body: JSON.stringify(body) });
+        else await post("/shifts", body);
+        toast(s ? "حُفظت الوردية" : "أُضيفت الوردية", "ok");
+        await loadShifts(true); drawShifts();
+      } catch (e) { toast(e.message, "err"); return false; }
+    },
+  });
+}
+
+/* ===================== سجل العمليات ===================== */
+
+PAGES.audit = {
+  render: () => '<div class="stack"><section id="auBody">' + skeleton(5) + "</section></div>",
+  async mount() {
+    state.auditFilter = state.auditFilter || "";
+    await loadAudit(false);
+  },
+};
+
+async function loadAudit(more) {
+  const host = $("auBody");
+  if (!host) return;
+  const cur = state.audit && more ? state.audit : { entries: [], actions: {}, done: false };
+  const last = cur.entries.length ? cur.entries[cur.entries.length - 1].id : null;
+  const q = "?limit=100" + (state.auditFilter ? "&action=" + encodeURIComponent(state.auditFilter) : "") +
+            (more && last ? "&before_id=" + last : "");
+  try {
+    const r = await api("/admin/audit" + q);
+    state.audit = {
+      entries: cur.entries.concat(r.entries),
+      actions: r.actions,
+      done: r.entries.length < 100,
+    };
+  } catch (e) { host.innerHTML = errorCard(e.message); return; }
+  if (state.route !== "audit") return;
+  drawAudit();
+}
+
+function auditDetail(d) {
+  if (!d) return "";
+  try {
+    const o = JSON.parse(d);
+    const LABEL = { decision: "القرار", name: "الاسم", username: "المستخدم", role: "الدور",
+      department: "القسم", note: "ملاحظة", employee_id: "الموظف", radius_m: "النطاق",
+      chunks: "مقاطع", shift_id: "الوردية", ip: "العنوان", manager_id: "المدير",
+      start_time: "من", end_time: "إلى", days: "الأيام", grace_minutes: "المهلة",
+      is_active: "فعّالة", employees: "موظفون", present_days: "أيام حضور",
+      late_days: "أيام تأخير", absent_days: "أيام غياب", latitude: "خط العرض",
+      longitude: "خط الطول" };
+    const VAL = { approved: "اعتماد", rejected: "رفض", employee: "موظف", manager: "مدير", admin: "مسؤول" };
+    return Object.entries(o).filter(([, v]) => v !== null && v !== "" && typeof v !== "object")
+      .map(([k, v]) => (LABEL[k] || k) + ": " +
+        (k === "days" ? String(v).split("").map(i => DAY_SHORT[+i] || i).join(" ")
+         : v === true ? "نعم" : v === false ? "لا" : (VAL[v] || v))).join("، ");
+  } catch { return d; }
+}
+
+function drawAudit() {
+  const host = $("auBody");
+  const A = state.audit;
+  const opts = Object.entries(A.actions);
+  host.innerHTML =
+    '<div class="card flush">' +
+      '<div class="card-head"><h2 class="grow">آخر العمليات</h2>' +
+        '<select class="in sm" id="auFilter" aria-label="تصفية بنوع العملية">' +
+          '<option value="">كل العمليات</option>' +
+          opts.map(([k, v]) => '<option value="' + esc(k) + '"' +
+            (state.auditFilter === k ? " selected" : "") + ">" + esc(v) + "</option>").join("") +
+        "</select></div>" +
+      (A.entries.length
+        ? '<div class="t-wrap"><table class="t"><thead><tr>' +
+            "<th>الوقت</th><th>من</th><th>العملية</th><th>على</th><th>التفاصيل</th></tr></thead><tbody>" +
+          A.entries.map(e =>
+            '<tr><td class="num nowrap">' + esc(day(e.at)) + " " + esc(clock(e.at)) + "</td>" +
+              "<td>" + esc(e.actor_name || e.actor) +
+                (e.actor_name ? '<div class="sub ltr">' + esc(e.actor) + "</div>" : "") + "</td>" +
+              "<td>" + (e.action === "login.failed" ? '<span class="tag outside">' : '<span class="tag plain">') +
+                esc(e.label) + "</span></td>" +
+              '<td class="ltr nowrap">' + esc(e.target || "") + "</td>" +
+              '<td class="sub">' + esc(auditDetail(e.detail)) + "</td></tr>").join("") +
+          "</tbody></table></div>" +
+          (A.done ? "" : '<div class="more"><button class="btn sm" id="auMore">الأقدم</button></div>')
+        : empty(ICONS.list, "لا عمليات مسجّلة", "ستظهر هنا الإضافات والحذف والقرارات وتغيير كلمات المرور.")) +
+    "</div>";
+
+  $("auFilter").onchange = () => { state.auditFilter = $("auFilter").value; loadAudit(false); };
+  const m = $("auMore");
+  m && (m.onclick = () => { m.disabled = true; loadAudit(true); });
+}
+
+/* ===================== التقرير الشهري ===================== */
+
+function thisMonth() {
+  const d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+}
+
+function reportCardHtml(scopeText) {
+  return '<div class="card report">' +
+      '<div class="grow"><h2>تقرير الحضور الشهري</h2>' +
+        '<p class="sub">' + esc(scopeText) + ": الحضور والساعات والتأخير والغياب والإجازات، في ملف Excel.</p></div>" +
+      '<label class="field inline"><span>الشهر</span>' +
+        '<input class="in ltr" id="rpMonth" type="month" value="' + thisMonth() + '"></label>' +
+      '<button class="btn sm" id="rpGo">' + ICONS.sheet + " تنزيل</button>" +
+    "</div>";
+}
+
+function wireReportCard() {
+  const b = $("rpGo");
+  if (!b) return;
+  b.onclick = async () => {
+    const month = $("rpMonth").value || thisMonth();
+    b.disabled = true;
+    try {
+      const r = await fetch(API + "/reports/attendance?month=" + encodeURIComponent(month),
+                            { headers: { Authorization: "Bearer " + state.token } });
+      if (!r.ok) {
+        let msg = "تعذّر إنشاء التقرير (" + r.status + ")";
+        try { msg = (await r.json()).detail || msg; } catch {}
+        throw new Error(msg);
+      }
+      const url = URL.createObjectURL(await r.blob());
+      const a = document.createElement("a");
+      a.href = url; a.download = "attendance-" + month + ".xlsx";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast("نُزّل التقرير", "ok");
+    } catch (e) { toast(e.message, "err"); }
+    finally { b.disabled = false; }
+  };
+}
+</script>
+<script>
+/* ===================================================================
    الواجهات الثلاث
 
    كل دور له شريطه وصفحاته. الموظف لا يرى أدوات الإدارة، والأدمن
@@ -3032,7 +3655,7 @@ const SHELLS = {
   },
   admin: {
     label: "مسؤول النظام",
-    pages: ["overview", "people", "structure", "sites", "knowledge", "usage", "settings"],
+    pages: ["overview", "people", "shifts", "structure", "sites", "knowledge", "audit", "usage", "settings"],
     tabs:  ["overview", "people", "sites", "usage"],
   },
 };
@@ -3057,6 +3680,8 @@ const META = {
   structure:      { icon: "org",    label: "الهيكل",        title: "الهيكل التنظيمي", sub: "الأقسام وخطوط التبعية" },
   sites:          { icon: "pin",    label: "المواقع",       title: "مواقع العمل",     sub: "النطاقات المعتمدة للحضور" },
   usage:          { icon: "chart",  label: "الاستخدام",     title: "الاستخدام",       sub: "الأسئلة والتكلفة" },
+  shifts:         { icon: "clock",  label: "الورديات",      title: "الورديات",        sub: "الدوام المتوقع لكل موظف" },
+  audit:          { icon: "list",   label: "سجل العمليات",  title: "سجل العمليات",    sub: "من فعل ماذا، ومتى" },
 };
 
 /* عدّادات تظهر بجانب الوجهة — ما ينتظر قرار المستخدم */
@@ -3099,7 +3724,8 @@ function sideHtml() {
   const who = state.user.name || "";
 
   return '<aside class="side">' +
-    '<div class="brand">' + ringMark(28) + "مساحة العمل</div>" +
+    '<div class="brand">' + ringMark(28) + '<span class="grow">مساحة العمل</span>' +
+      bellHtml("bell") + "</div>" +
     '<nav aria-label="التنقّل">' +
       main.map(item).join("") +
       '<div class="nav-gap"></div>' +
@@ -3117,7 +3743,7 @@ function sideHtml() {
 
 function mobHeadHtml() {
   return '<header class="mob-head">' + ringMark(24) +
-    '<span class="grow">مساحة العمل</span>' +
+    '<span class="grow">مساحة العمل</span>' + bellHtml("bellM") +
     '<button class="btn ghost sm" id="signOutM" aria-label="خروج">' + ICONS.out + "</button>" +
   "</header>";
 }
@@ -3140,6 +3766,7 @@ function tabsHtml() {
 
 function render() {
   if (!state.user) { renderAuth(); return; }
+  if (state.mustChange) { renderPasswordGate(); return; }
 
   const shell = SHELLS[shellFor(state.user.role)];
   if (shell.pages.indexOf(state.route) < 0) state.route = shell.pages[0];
@@ -3174,6 +3801,10 @@ function wireShell() {
   ["signOut", "signOutM"].forEach(id => {
     const b = $(id);
     b && (b.onclick = () => signOut(false));
+  });
+  ["bell", "bellM"].forEach(id => {
+    const b = $(id);
+    b && (b.onclick = e => { e.stopPropagation(); toggleNotifPanel(b); });
   });
 }
 
