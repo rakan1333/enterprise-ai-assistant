@@ -1,18 +1,32 @@
+# أسرار
 .env
+.env.*
+!.env.example
+.auth_secret
+accounts.txt
+
+# بيانات التشغيل — لا تُرفع أبداً
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
 vectorstore/
-__pycache__/
-*.py[cod]
-.ipynb_checkpoints/
+vectorstore.bak-*/
+backups/
+logs/
+
+# ملفات الشركة
 *.pdf
 *.docx
 *.xlsx
-debug.py
-logs/
-calibrate.py
-debuq.py
-.pytest_cache/
-.pytest_cache/
+
+# بايثون
 __pycache__/
-accounts.txt
-.auth_secret
-*.db
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# سكربتات محلية
+debug.py
+debuq.py
+calibrate.py

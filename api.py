@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field
 
 import os
 import secrets
+import threading
+from pathlib import Path
 
 import agent
 import attendance
@@ -21,6 +23,7 @@ import guardrails
 import hybrid
 import metrics
 import migrations
+import onboarding
 import org
 import ratelimit
 import rag_engine as engine
@@ -48,7 +51,21 @@ def _ms(start: float) -> int:
 async def lifespan(app: FastAPI):
     log.info("بدء تشغيل الخدمة — تحميل قاعدة المتجهات")
     migrations.migrate()            # مخطّط تراكمي — لا إعادة بناء تدميرية
+    # أول مسؤول على قاعدة فارغة (النشر الأول) — لا أثر إن وُجد أي حساب
+    if onboarding.bootstrap_admin(
+        os.getenv("ADMIN_USERNAME", ""), os.getenv("ADMIN_PASSWORD", ""),
+        os.getenv("ADMIN_NAME", "مسؤول النظام"), path=tools.DB_PATH,
+    ):
+        log.warning("أُنشئ أول حساب مسؤول من متغيرات البيئة — احذف ADMIN_PASSWORD الآن")
     state["collection"] = engine.get_collection()
+    if os.getenv("EMBED_WARMUP") == "1":
+        # تحميل النموذج في الخلفية: فحص الصحة يمرّ فوراً، وأول سؤال لا ينتظر
+        def _warm():
+            try:
+                engine.embedding_function()(["تهيئة"])
+            except Exception:
+                log.exception("فشل تحميل نموذج التضمين")
+        threading.Thread(target=_warm, daemon=True).start()
     log.info("الخدمة جاهزة — %d قطعة مخزّنة", state["collection"].count())
     yield
     log.info("إيقاف الخدمة")
@@ -76,7 +93,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX") or None,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
     max_age=600,
 )
@@ -374,6 +391,10 @@ class UploadResult(BaseModel):
 def login(req: LoginRequest, request: Request):
     # التحديد بالعنوان: لا هوية بعد. يُبطئ تخمين كلمات المرور.
     ratelimit.login_limiter.check(ratelimit.client_key(request))
+    # ومفتاح للحساب نفسه: خلف وكيل النشر قد يُزوَّر العنوان (X-Forwarded-For)،
+    # فلا يكفي العنوان وحده لإبطاء تخمين كلمة مرور حساب بعينه.
+    acct_key = "acct:" + req.username.strip().lower()
+    ratelimit.login_limiter.check(acct_key)
 
     try:
         user = auth.authenticate(req.username, req.password)
@@ -382,6 +403,7 @@ def login(req: LoginRequest, request: Request):
 
     # الدخول الناجح يُحرّر العدّاد — الحد ضد الفشل المتكرر لا الاستخدام
     ratelimit.login_limiter.reset(ratelimit.client_key(request))
+    ratelimit.login_limiter.reset(acct_key)
 
     return LoginResponse(
         token=auth.create_token(user),
@@ -450,6 +472,103 @@ def remove_user(username: str, user: dict = Depends(current_user)):
     log.warning("حذف %s الحساب: %s", user["name"], username)
 
 
+# ---------- الموظفون (المسؤول) ----------
+
+class NewEmployeeRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    job_title: str = Field(min_length=2, max_length=80)
+    username: str = Field(min_length=2, max_length=32)
+    department_id: str = Field(default="", max_length=20)
+    new_department: str = Field(default="", max_length=60)
+    manager_id: str = Field(default="", max_length=20)
+    annual_leave: int = Field(default=21, ge=0, le=60)
+    email: str = Field(default="", max_length=120)
+    hire_date: str = Field(default="", max_length=10)
+    role: str = Field(default="employee", pattern="^(employee|manager)$")
+    password: str = Field(default="", max_length=200)
+
+
+class NewEmployeeResponse(BaseModel):
+    employee_id: str
+    name: str
+    username: str
+    role: str
+    department_id: str
+    department: str
+    manager_id: str | None = None
+    manager_name: str | None = None
+    password: str | None = None
+    note: str = ""
+
+
+class EmployeeRow(BaseModel):
+    employee_id: str
+    name: str
+    job_title: str = ""
+    department_id: str | None = None
+    department: str | None = None
+    manager_id: str | None = None
+    manager_name: str | None = None
+    annual_leave: int = 0
+    leave_used: int = 0
+    employment_status: str = "active"
+    username: str | None = None
+    role: str | None = None
+
+
+@app.get("/admin/employees", response_model=list[EmployeeRow], tags=["الموظفون"])
+def admin_list_employees(user: dict = Depends(current_user)):
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail="قائمة الموظفين تتطلب صلاحية مسؤول")
+    return [EmployeeRow(**r) for r in onboarding.list_employees(path=tools.DB_PATH)]
+
+
+@app.post("/admin/employees", response_model=NewEmployeeResponse, status_code=201,
+          tags=["الموظفون"])
+def admin_create_employee(req: NewEmployeeRequest, user: dict = Depends(current_user)):
+    """سجل الموظف وحسابه معاً — أو لا شيء."""
+    if not auth.is_admin(user):
+        log.warning("منع إضافة موظف: %s ليس مسؤولاً", user["name"])
+        raise HTTPException(status_code=403, detail="إضافة الموظفين تتطلب صلاحية مسؤول")
+    try:
+        out = onboarding.create_employee(**req.model_dump(), path=tools.DB_PATH)
+    except onboarding.OnboardingError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    log.info("أضاف %s الموظف %s (%s)", user["name"], out["employee_id"], out["username"])
+    note = "كلمة المرور تظهر مرة واحدة — انسخها الآن." if out["password"] else ""
+    return NewEmployeeResponse(**out, note=note)
+
+
+@app.get("/admin/backup", tags=["الموظفون"])
+def admin_backup(user: dict = Depends(current_user)):
+    """نسخة متسقة من قاعدة البيانات للتنزيل — للمسؤول فقط.
+
+    واجهة النسخ في SQLite تأخذ لقطة صحيحة حتى أثناء الكتابة، بخلاف
+    نسخ الملف مباشرة. الملف المؤقت يُحذف بعد الإرسال.
+    """
+    if not auth.is_admin(user):
+        raise HTTPException(status_code=403, detail="النسخ الاحتياطي يتطلب صلاحية مسؤول")
+    import sqlite3
+    import tempfile
+    from datetime import datetime
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
+
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    src = sqlite3.connect(tools.DB_PATH)
+    dst = sqlite3.connect(tmp)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    log.warning("نزّل %s نسخة احتياطية من قاعدة البيانات", user["name"])
+    name = f"company-{datetime.now():%Y%m%d-%H%M}.db"
+    return FileResponse(tmp, filename=name, media_type="application/octet-stream",
+                        background=BackgroundTask(os.remove, tmp))
+
+
 @app.get("/auth/me", response_model=MeResponse, tags=["المصادقة"])
 def me(user: dict = Depends(current_user)):
     """الهوية من الرمز وحده — لا معامل يختار موظفاً آخر.
@@ -477,6 +596,25 @@ def me(user: dict = Depends(current_user)):
 
 
 # ---------- النظام ----------
+
+UI_FILE = Path(__file__).with_name("ui.html")
+
+
+@app.get("/", include_in_schema=False)
+def ui_page():
+    """الواجهة من نفس أصل الـ API: لا CORS، ورابط واحد للموظفين."""
+    from fastapi.responses import HTMLResponse
+    try:
+        page = UI_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="ui.html غير موجود")
+    page = page.replace("<body>", '<body>\n<script>window.API_BASE = "";</script>', 1)
+    return HTMLResponse(page, headers={
+        "Cache-Control": "no-cache",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "same-origin",
+        "Permissions-Policy": "geolocation=(self), camera=(), microphone=()",
+    })
 
 @app.get("/health", response_model=HealthResponse, tags=["النظام"])
 def health():

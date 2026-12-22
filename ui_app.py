@@ -1,79 +1,132 @@
-"""واجهة المساعد المؤسسي — تصميم مخصّص داخل Streamlit.
+"""غلاف Streamlit يقدّم ui.html.
 
-    streamlit run ui_app.py
+وظيفته واحدة: عرض الصفحة بكامل ارتفاع النافذة مع تمرير يعمل.
+كل المنطق في الواجهة، ولا شيء هنا سوى التقديم.
 
-تتطلّب تشغيل الخادم أولاً في نافذة منفصلة:
+التمرير سبب وجود هذا الملف بصيغته الحالية. components.html يضع
+الصفحة في إطار بارتفاع ثابت، وبذلك مشكلتان لا واحدة:
 
-    uvicorn api:app --reload
+  1. scrolling=False افتراضاً، فيُقصّ ما تجاوز الارتفاع بلا شريط
+     تمرير ولا رسالة.
+  2. وحدات svh داخل الإطار تقاس بارتفاع الإطار لا بارتفاع
+     النافذة. فإطار ارتفاعه 2000 بكسل يجعل الشريط الجانبي
+     2000 بكسل أيضاً، ويبطل التثبيت اللاصق.
+
+فالعلاج: إطار بارتفاع النافذة تماماً (100dvh بـ CSS)، وتمرير
+مفعّل داخله. عندها تطابق svh ما ينبغي، وتتصرّف الصفحة كأنها
+في تبويب مستقلّ.
 """
 
-import os
-from pathlib import Path
+import pathlib
 
 import streamlit as st
 import streamlit.components.v1 as components
-from dotenv import load_dotenv
 
-load_dotenv()
+HERE = pathlib.Path(__file__).parent
 
-API_BASE = os.getenv("API_BASE_URL", "http://localhost:8000")
-UI_PATH = Path(__file__).parent / "ui.html"
+# الاسم المعتمد أولاً، ثم أسماء بديلة شاعت أثناء التطوير —
+# أرخص من رسالة خطأ لمن نسي إعادة التسمية.
+CANDIDATES = ("ui.html", "ui_v2.html", "ui_L4.html")
+
+
+def find_page() -> pathlib.Path | None:
+    for name in CANDIDATES:
+        p = HERE / name
+        if p.exists():
+            return p
+    return None
+
+
+def api_base() -> str:
+    """عنوان الـ API.
+
+    على نفس الجهاز هو المنفذ 8000. وعند النشر تصير الواجهة والـ API
+    على أصل واحد، فتُضبط القيمة إلى نصّ فارغ في secrets.toml:
+
+        API_BASE = ""
+    """
+    try:
+        value = st.secrets["API_BASE"]
+    except Exception:
+        return "http://localhost:8000"
+    return "" if value is None else str(value)
+
 
 st.set_page_config(
-    page_title="المساعد المؤسسي",
-    page_icon="📚",
+    page_title="مساحة العمل",
+    page_icon="◉",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-# إخفاء عناصر Streamlit ومنع التمرير على مستوى الصفحة.
-# الإطار يُمدَّد بالسكربت ليطابق ارتفاع النافذة تماماً — الارتفاع الثابت
-# يعني إما فراغاً أسفل الشاشة أو صندوق كتابة خارج حدودها.
+# إخفاء هيكل Streamlit وتثبيت الإطار على ارتفاع النافذة.
+# !important لازم: أنماط Streamlit تأتي بعد هذي في ترتيب الصفحة.
 st.markdown(
     """
     <style>
-      #MainMenu, header, footer { visibility: hidden; height: 0; }
-      .block-container { padding: 0 !important; max-width: 100% !important; }
-      div[data-testid="stAppViewBlockContainer"] { padding: 0 !important; }
-      div[data-testid="stVerticalBlock"] { gap: 0 !important; }
-      .stApp { background: #07080b; overflow: hidden; }
-      html, body { overflow: hidden !important; }
-      iframe { border: 0; display: block; }
-    </style>
+      header[data-testid="stHeader"] { display: none; }
+      #MainMenu, footer { display: none; }
 
-    <script>
-      (function () {
-        function fit() {
-          const doc = window.parent.document;
-          const h = window.parent.innerHeight - 8;
-          doc.querySelectorAll('iframe').forEach(function (f) {
-            f.style.height = h + 'px';
-            f.setAttribute('height', h);
-          });
-        }
-        fit();
-        setTimeout(fit, 120);
-        setTimeout(fit, 400);
-        setTimeout(fit, 900);
-        window.parent.addEventListener('resize', fit);
-      })();
-    </script>
+      [data-testid="stAppViewContainer"] > .main { padding: 0 !important; }
+      .block-container {
+        padding: 0 !important;
+        margin: 0 !important;
+        max-width: 100% !important;
+      }
+      [data-testid="stVerticalBlock"] { gap: 0 !important; }
+      [data-testid="stElementContainer"] { margin: 0 !important; }
+
+      /* الغلاف والإطار معاً بارتفاع النافذة.
+         الغلاف وحده كان الخلل: Streamlit يعطيه الارتفاع الممرَّر
+         إلى components.html ويقصّ ما تجاوزه. فإطارٌ بـ 100dvh
+         داخل غلافٍ بـ 900 بكسل يعني أن الفارق يُقصّ، ولا يُمرَّر
+         أيضاً لأن المستند يطابق الإطار تماماً فلا شيء يفيض.
+         قياساً: نافذة 1100 وغلاف 900 ← 200 بكسل لا تُرى أبداً. */
+      [data-testid="stIFrame"],
+      [data-testid="stCustomComponentV1"],
+      .element-container:has(> iframe),
+      [data-testid="stElementContainer"]:has(iframe) {
+        height: 100dvh !important;
+        max-height: 100dvh !important;
+        overflow: hidden !important;
+      }
+
+      iframe[title="streamlit.components.v1.html"],
+      iframe[title="streamlit.components.v1.iframe"],
+      [data-testid="stIFrame"] iframe,
+      [data-testid="stCustomComponentV1"] iframe {
+        height: 100% !important;
+        min-height: 100% !important;
+        width: 100% !important;
+        display: block;
+        border: 0;
+      }
+
+      html, body { overflow: hidden; }
+    </style>
     """,
     unsafe_allow_html=True,
 )
 
-if not UI_PATH.exists():
-    st.error(f"ملف الواجهة غير موجود: {UI_PATH}")
+page_file = find_page()
+if page_file is None:
+    st.error(
+        "لم يُعثر على ملف الواجهة بجانب هذا الملف. "
+        "المتوقّع أحد: " + "، ".join(CANDIDATES)
+    )
     st.stop()
 
-html = UI_PATH.read_text(encoding="utf-8")
+page = page_file.read_text(encoding="utf-8")
 
-# حقن عنوان الخادم قبل تشغيل سكربت الواجهة
-html = html.replace(
-    "<head>",
-    f'<head>\n<script>window.API_BASE="{API_BASE}";</script>',
+# حقن عنوان الـ API قبل أول سكربت في الصفحة. الواجهة تقرأ
+# window.API_BASE، ونصّ فارغ يعني "نفس الأصل" لا "غير مضبوط" —
+# ولذلك تفحصه الواجهة بـ !== undefined لا بـ ||.
+page = page.replace(
+    "<body>",
+    "<body>\n<script>window.API_BASE = " + repr(api_base()) + ";</script>",
     1,
 )
 
-# قيمة أوّلية معقولة — السكربت أعلاه يصحّحها فور التحميل
-components.html(html, height=700, scrolling=False)
+# الارتفاع هنا قيمة أوّلية يدهسها CSS أعلاه؛ و scrolling=True هو
+# ما يسمح للإطار بشريط تمرير خاصّ به.
+components.html(page, height=900, scrolling=True)

@@ -39,16 +39,137 @@ SYSTEM_PROMPT = """أنت مساعد مؤسسي. أجب على السؤال با
 
 # ---------- قاعدة البيانات ----------
 
+# ---------- التضمين ----------
+# نفس النموذج (multilingual-e5-base) لكن بصيغة ONNX مضغوطة int8 بدل PyTorch:
+# الذاكرة تنزل من ~1.5 جيجا إلى ~0.5، ولا نحتاج torch في النشر.
+# المعالجة مطابقة لـ sentence-transformers: متوسط الرموز ثم تطبيع L2.
+EMBED_ONNX_REPO = os.getenv("EMBED_ONNX_REPO", "Xenova/multilingual-e5-base")
+EMBED_ONNX_FILE = os.getenv("EMBED_ONNX_FILE", "onnx/model_quantized.onnx")
+EMBED_ONNX_REVISION = os.getenv("EMBED_ONNX_REVISION", "main")
+EMBED_MAX_TOKENS = 512
+EMBED_BATCH = 16
+
+
+class E5OnnxEmbedding(embedding_functions.EmbeddingFunction):
+    """e5 عبر onnxruntime. يُحمَّل النموذج عند أول استخدام فقط."""
+
+    def __init__(self, repo: str = EMBED_ONNX_REPO, file: str = EMBED_ONNX_FILE,
+                 revision: str = EMBED_ONNX_REVISION):
+        self.repo, self.file, self.revision = repo, file, revision
+        self._session = None
+        self._tokenizer = None
+        self._inputs: set[str] = set()
+        self._pad_id = 1
+
+    def _load(self):
+        if self._session is not None:
+            return
+        import onnxruntime as ort
+        from huggingface_hub import hf_hub_download
+        from tokenizers import Tokenizer
+
+        model_path = hf_hub_download(self.repo, self.file, revision=self.revision)
+        tok_path = hf_hub_download(self.repo, "tokenizer.json", revision=self.revision)
+
+        tok = Tokenizer.from_file(tok_path)
+        pad_id = tok.token_to_id("<pad>")
+        self._pad_id = 1 if pad_id is None else pad_id
+
+        opts = ort.SessionOptions()
+        threads = int(os.getenv("EMBED_THREADS", "0"))
+        if threads > 0:
+            opts.intra_op_num_threads = threads
+        session = ort.InferenceSession(
+            model_path, sess_options=opts, providers=["CPUExecutionProvider"]
+        )
+        self._inputs = {i.name for i in session.get_inputs()}
+        self._tokenizer = tok
+        self._session = session
+        log.info("embedding model loaded: %s/%s", self.repo, self.file)
+
+    def _embed_batch(self, texts: list[str]):
+        import numpy as np
+
+        # القصّ والحشو يدوياً: واجهتهما تغيّرت بين إصدارات tokenizers.
+        # عند القصّ نُبقي آخر رمز (</s>) كما يفعل sentence-transformers.
+        seqs = []
+        for e in self._tokenizer.encode_batch(texts):
+            ids_ = list(e.ids)
+            if len(ids_) > EMBED_MAX_TOKENS:
+                ids_ = ids_[:EMBED_MAX_TOKENS - 1] + ids_[-1:]
+            seqs.append(ids_)
+        width = max(len(x) for x in seqs)
+        ids = np.full((len(seqs), width), self._pad_id, dtype=np.int64)
+        mask = np.zeros((len(seqs), width), dtype=np.int64)
+        for r, x in enumerate(seqs):
+            ids[r, :len(x)] = x
+            mask[r, :len(x)] = 1
+        feeds = {"input_ids": ids, "attention_mask": mask}
+        if "token_type_ids" in self._inputs:
+            feeds["token_type_ids"] = np.zeros_like(ids)
+        hidden = self._session.run(None, feeds)[0]          # [B, T, H]
+        m = mask[..., None].astype(np.float32)
+        pooled = (hidden * m).sum(axis=1) / np.clip(m.sum(axis=1), 1e-9, None)
+        norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+        return pooled / np.clip(norms, 1e-12, None)
+
+    def __call__(self, input):
+        self._load()
+        texts = list(input)
+        out = []
+        for i in range(0, len(texts), EMBED_BATCH):
+            out.extend(self._embed_batch(texts[i:i + EMBED_BATCH]))
+        return out
+
+    @staticmethod
+    def name() -> str:
+        return "e5_onnx"
+
+    def get_config(self) -> dict:
+        return {"repo": self.repo, "file": self.file, "revision": self.revision}
+
+    @staticmethod
+    def build_from_config(config: dict) -> "E5OnnxEmbedding":
+        return E5OnnxEmbedding(
+            config.get("repo", EMBED_ONNX_REPO),
+            config.get("file", EMBED_ONNX_FILE),
+            config.get("revision", EMBED_ONNX_REVISION),
+        )
+
+    def default_space(self):
+        return "cosine"
+
+
+try:  # تسجيله يسمح لـ chroma بإعادة بنائه من إعداد المجموعة المحفوظ
+    embedding_functions.register_embedding_function(E5OnnxEmbedding)
+except (AttributeError, ValueError):
+    pass
+
+_EMBED_FN = None
+
+
+def embedding_function() -> E5OnnxEmbedding:
+    global _EMBED_FN
+    if _EMBED_FN is None:
+        _EMBED_FN = E5OnnxEmbedding()
+    return _EMBED_FN
+
+
 def get_collection():
     client = chromadb.PersistentClient(path=VECTORSTORE_PATH)
-    embed_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name=EMBED_MODEL
-    )
-    return client.get_or_create_collection(
-        name=COLLECTION_NAME,
-        embedding_function=embed_fn,
-        metadata={"hnsw:space": "cosine"},
-    )
+    try:
+        return client.get_or_create_collection(
+            name=COLLECTION_NAME,
+            embedding_function=embedding_function(),
+            metadata={"hnsw:space": "cosine"},
+        )
+    except ValueError as e:
+        if "embedding function" not in str(e).lower():
+            raise
+        raise RuntimeError(
+            "قاعدة المتجهات مبنية بنسخة التضمين القديمة. "
+            "شغّل مرة واحدة: python migrate_embeddings.py"
+        ) from e
 
 
 # ---------- استخراج النص ----------

@@ -1,6 +1,7 @@
 """إعداد تسجيل الأحداث — مركزي لكل المشروع."""
 
 import logging
+import logging.handlers
 import sys
 from pathlib import Path
 
@@ -23,11 +24,14 @@ def setup_logging(level: str = "INFO") -> None:
     console.setFormatter(formatter)
     root.addHandler(console)
 
-    file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    # تدوير: على السيرفر يعيش الملف في القرص الدائم، فلا يُترك يكبر بلا حد
+    file_handler = logging.handlers.RotatingFileHandler(
+        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
 
-    for noisy in ("httpx", "urllib3", "chromadb", "sentence_transformers"):
+    for noisy in ("httpx", "urllib3", "chromadb", "sentence_transformers", "huggingface_hub"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 

@@ -1,0 +1,6 @@
+# للتطوير والاختبارات فقط — لا تُثبَّت على السيرفر
+-r requirements.txt
+pytest
+pytest-asyncio
+onnx
+streamlit
